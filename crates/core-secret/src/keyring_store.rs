@@ -20,6 +20,7 @@ impl KeyringStore {
 
     /// Creates an entry compatible with `github.com/zalando/go-keyring` on Windows,
     /// where `TargetName` is `<service>:<profile_id>:<key>` (`chemssh-launcher:<id>:password`).
+    #[cfg(target_os = "windows")]
     fn go_compatible_entry(&self, profile_id: &str, key: &str) -> Result<keyring::Entry, SecretError> {
         let user = username(profile_id, key);
         let target = format!("{}:{user}", self.service);
@@ -82,20 +83,29 @@ impl SecretStore for KeyringStore {
     }
 
     fn get(&self, profile_id: &str, key: &str) -> Result<Option<String>, SecretError> {
-        let go_entry = self.go_compatible_entry(profile_id, key)?;
-        if let Some(secret) = read_entry_flexible(&go_entry)? {
-            return Ok(Some(secret));
+        #[cfg(target_os = "windows")]
+        {
+            let go_entry = self.go_compatible_entry(profile_id, key)?;
+            if let Some(secret) = read_entry_flexible(&go_entry)? {
+                return Ok(Some(secret));
+            }
         }
         let default_entry = self.default_entry(profile_id, key)?;
         read_entry_flexible(&default_entry)
     }
 
     fn delete(&self, profile_id: &str, key: &str) -> Result<(), SecretError> {
-        let go_entry = self.go_compatible_entry(profile_id, key)?;
-        let go_res = match go_entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(SecretError::Backend(format!("keyring delete failed: {e}"))),
+        #[cfg(target_os = "windows")]
+        let go_res = {
+            let go_entry = self.go_compatible_entry(profile_id, key)?;
+            match go_entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(SecretError::Backend(format!("keyring delete failed: {e}"))),
+            }
         };
+        #[cfg(not(target_os = "windows"))]
+        let go_res: Result<(), SecretError> = Ok(());
+
         let default_entry = self.default_entry(profile_id, key)?;
         let def_res = match default_entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),

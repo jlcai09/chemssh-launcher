@@ -1,4 +1,4 @@
-use core_config::{Profile, ProfileStore};
+use core_config::{Profile, ProfileStore, AUTH_PASSWORD, AUTH_PRIVATE_KEY};
 use core_secret::{KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN};
 use core_session::{is_port_available, suggest_free_ports};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,14 @@ pub(crate) fn save_profile_impl(
     req: SaveProfileRequest,
 ) -> Result<SaveProfileResponse, String> {
     let mut profile = req.profile;
+    profile.name = profile.name.trim().to_string();
+    profile.ssh_host = profile.ssh_host.trim().to_string();
+    profile.ssh_user = profile.ssh_user.trim().to_string();
+    profile.private_key_path = profile.private_key_path.trim().to_string();
+    profile.remote_host = profile.remote_host.trim().to_string();
+    profile.local_host = profile.local_host.trim().to_string();
+    profile.local_url_path = profile.local_url_path.trim().to_string();
+    profile.health_check_url = profile.health_check_url.trim().to_string();
     profile.local_proxy = profile.local_proxy.normalized();
     profile.x11 = profile.x11.normalized();
 
@@ -181,27 +189,90 @@ pub fn reorder_profiles(state: State<'_, AppState>, ids: Vec<String>) -> Result<
     state.profiles.reorder(&ids).map_err(|e| e.to_string())
 }
 
+pub(crate) fn duplicate_profile_impl(
+    state: &AppState,
+    id_or_name: &str,
+    new_name: Option<String>,
+) -> Result<Profile, String> {
+    let source = state.profiles.get(id_or_name).map_err(|e| e.to_string())?;
+    let mut dup = state
+        .profiles
+        .duplicate(id_or_name)
+        .map_err(|e| e.to_string())?;
+    if let Some(name) = new_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        dup.name = name;
+    }
+
+    let rollback = |dup_id: &str| {
+        let _ = state.secrets.delete_profile_secrets(dup_id);
+        let _ = state.profiles.delete(dup_id);
+    };
+
+    let copy_secret = |key: &str| -> Result<bool, String> {
+        match state.secrets.get(&source.id, key) {
+            Ok(Some(val)) => {
+                state
+                    .secrets
+                    .set(&dup.id, key, &val)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+
+    let (has_password, has_passphrase) = if source.is_local() {
+        (false, false)
+    } else if source.auth_method == AUTH_PASSWORD {
+        match copy_secret(KEY_PASSWORD) {
+            Ok(copied) => (copied, false),
+            Err(err) => {
+                rollback(&dup.id);
+                return Err(err);
+            }
+        }
+    } else if source.auth_method == AUTH_PRIVATE_KEY {
+        match copy_secret(KEY_PRIVATE_PASSPHRASE) {
+            Ok(copied) => (false, copied),
+            Err(err) => {
+                rollback(&dup.id);
+                return Err(err);
+            }
+        }
+    } else {
+        (false, false)
+    };
+
+    let has_token = match copy_secret(KEY_SECURITY_TOKEN) {
+        Ok(copied) => copied,
+        Err(err) => {
+            rollback(&dup.id);
+            return Err(err);
+        }
+    };
+
+    dup.has_password = has_password;
+    dup.has_private_key_passphrase = has_passphrase;
+    dup.has_security_token = has_token;
+
+    let dup_id = dup.id.clone();
+    match state.profiles.save(dup) {
+        Ok(saved) => Ok(saved),
+        Err(err) => {
+            rollback(&dup_id);
+            Err(err.to_string())
+        }
+    }
+}
+
 #[tauri::command]
 pub fn duplicate_profile(
     state: State<'_, AppState>,
     id_or_name: String,
     new_name: Option<String>,
 ) -> Result<Profile, String> {
-    let source = state.profiles.get(&id_or_name).map_err(|e| e.to_string())?;
-    let mut dup = state
-        .profiles
-        .duplicate(&id_or_name)
-        .map_err(|e| e.to_string())?;
-    if let Some(name) = new_name.filter(|s| !s.trim().is_empty()) {
-        dup.name = name;
-        dup = state.profiles.save(dup).map_err(|e| e.to_string())?;
-    }
-    for key in [KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN] {
-        if let Ok(Some(val)) = state.secrets.get(&source.id, key) {
-            let _ = state.secrets.set(&dup.id, key, &val);
-        }
-    }
-    Ok(dup)
+    duplicate_profile_impl(&state, &id_or_name, new_name)
 }
 
 #[tauri::command]
@@ -316,5 +387,150 @@ mod tests {
         .unwrap();
         delete_profile_impl(&state, &id).unwrap();
         assert_eq!(state.secrets.get(&id, KEY_SECURITY_TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn duplicate_profile_syncs_secret_flags_and_isolates_password_updates() {
+        let (_dir, state) = test_state();
+        let mut p = Profile::remote_defaults();
+        p.name = "  Primary Server  ".into();
+        p.ssh_host = "  example.com  ".into();
+        p.ssh_user = "  user  ".into();
+
+        let source = save_profile_impl(
+            &state,
+            SaveProfileRequest {
+                profile: p,
+                password: Some("ORIG_PW_DUMMY".into()),
+                security_token: Some("ORIG_TOK_DUMMY".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .profile;
+
+        assert_eq!(source.name, "Primary Server");
+        assert_eq!(source.ssh_host, "example.com");
+        assert_eq!(source.ssh_user, "user");
+
+        let dup = duplicate_profile_impl(&state, &source.id, Some("  Copied Server  ".into()))
+            .unwrap();
+        assert_ne!(dup.id, source.id);
+        assert_eq!(dup.name, "Copied Server");
+        assert!(dup.has_password);
+        assert!(dup.has_security_token);
+        assert!(!dup.has_private_key_passphrase);
+
+        // Reload from disk to confirm flags were persisted.
+        let reloaded_dup = state.profiles.get(&dup.id).unwrap();
+        assert!(reloaded_dup.has_password);
+        assert!(reloaded_dup.has_security_token);
+        assert_eq!(
+            state.secrets.get(&dup.id, KEY_PASSWORD).unwrap().as_deref(),
+            Some("ORIG_PW_DUMMY")
+        );
+        assert_eq!(
+            state
+                .secrets
+                .get(&dup.id, KEY_SECURITY_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some("ORIG_TOK_DUMMY")
+        );
+
+        // Changing the duplicated profile's password must not affect the source profile.
+        save_profile_impl(
+            &state,
+            SaveProfileRequest {
+                profile: reloaded_dup,
+                password: Some("NEW_DUP_PW_DUMMY".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.secrets.get(&dup.id, KEY_PASSWORD).unwrap().as_deref(),
+            Some("NEW_DUP_PW_DUMMY")
+        );
+        assert_eq!(
+            state
+                .secrets
+                .get(&source.id, KEY_PASSWORD)
+                .unwrap()
+                .as_deref(),
+            Some("ORIG_PW_DUMMY")
+        );
+    }
+
+    #[test]
+    fn duplicate_profile_rolls_back_when_secret_copy_fails() {
+        use core_secret::{SecretError, SecretStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailOnWriteStore {
+            inner: MemoryStore,
+            fail_writes: AtomicBool,
+        }
+
+        impl SecretStore for FailOnWriteStore {
+            fn set(&self, profile_id: &str, key: &str, value: &str) -> Result<(), SecretError> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(SecretError::Backend("simulated keyring failure".into()));
+                }
+                self.inner.set(profile_id, key, value)
+            }
+            fn get(&self, profile_id: &str, key: &str) -> Result<Option<String>, SecretError> {
+                self.inner.get(profile_id, key)
+            }
+            fn delete(&self, profile_id: &str, key: &str) -> Result<(), SecretError> {
+                self.inner.delete(profile_id, key)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(FailOnWriteStore {
+            inner: MemoryStore::new(),
+            fail_writes: AtomicBool::new(false),
+        });
+        let state = AppState::new_custom(
+            dir.path().to_path_buf(),
+            dir.path().join("profiles.json"),
+            dir.path().join("settings.json"),
+            dir.path().join("sftp-cache"),
+            store.clone(),
+        );
+
+        let mut p = Profile::remote_defaults();
+        p.name = "Source".into();
+        p.ssh_host = "example.com".into();
+        p.ssh_user = "user".into();
+        let source = save_profile_impl(
+            &state,
+            SaveProfileRequest {
+                profile: p,
+                password: Some("ORIG_PW_DUMMY".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .profile;
+
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let err = duplicate_profile_impl(&state, &source.id, None).unwrap_err();
+        assert!(err.contains("simulated keyring failure"));
+
+        // Rollback must remove the half-created duplicate while preserving source.
+        let list = state.profiles.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, source.id);
+        assert_eq!(
+            state
+                .secrets
+                .get(&source.id, KEY_PASSWORD)
+                .unwrap()
+                .as_deref(),
+            Some("ORIG_PW_DUMMY")
+        );
     }
 }

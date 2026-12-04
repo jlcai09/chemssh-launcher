@@ -311,6 +311,7 @@ impl SshConnection {
             }
         };
 
+        let ssh_user = profile.ssh_user.trim();
         let auth_result = match profile.auth_method.as_str() {
             AUTH_PASSWORD => {
                 let password = credentials
@@ -318,7 +319,7 @@ impl SshConnection {
                     .as_deref()
                     .ok_or_else(|| SshError::Auth("password is required".into()))?;
                 let first = handle
-                    .authenticate_password(&profile.ssh_user, password)
+                    .authenticate_password(ssh_user, password)
                     .await
                     .map_err(|e| SshError::Auth(format!("password authentication failed: {e}")))?;
                 match first {
@@ -331,7 +332,7 @@ impl SshConnection {
                     {
                         authenticate_keyboard_interactive_password(
                             &mut handle,
-                            &profile.ssh_user,
+                            ssh_user,
                             password,
                         )
                         .await?
@@ -359,14 +360,14 @@ impl SshConnection {
                 if key_arc.algorithm().is_rsa() {
                     authenticate_rsa_publickey_with_fallback(
                         &mut handle,
-                        &profile.ssh_user,
+                        ssh_user,
                         key_arc,
                     )
                     .await?
                 } else {
                     handle
                         .authenticate_publickey(
-                            &profile.ssh_user,
+                            ssh_user,
                             PrivateKeyWithHashAlg::new(key_arc, None),
                         )
                         .await

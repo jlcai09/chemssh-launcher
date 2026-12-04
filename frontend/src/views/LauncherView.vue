@@ -146,7 +146,7 @@
             <div class="form-grid">
               <el-form-item v-if="current.auth_method === 'password'" :label="t('launcher.authPassword')">
                 <div class="secret-edit">
-                  <el-input v-model="passwordInput" :placeholder="current.has_password ? t('launcher.savedKeepEmpty') : t('launcher.passwordNew')" show-password />
+                  <el-input v-model="passwordInput" autocomplete="new-password" :placeholder="current.has_password ? t('launcher.savedKeepEmpty') : t('launcher.passwordNew')" show-password />
                   <el-select v-model="passwordAction">
                     <el-option :label="t('launcher.secretKeep')" value="keep" />
                     <el-option :label="t('launcher.secretReplace')" value="replace" />
@@ -156,7 +156,7 @@
               </el-form-item>
               <el-form-item v-if="current.auth_method === 'private_key'" :label="t('launcher.passphrase')">
                 <div class="secret-edit">
-                  <el-input v-model="passphraseInput" :placeholder="current.has_private_key_passphrase ? t('launcher.savedKeepEmpty') : t('launcher.passphraseNew')" show-password />
+                  <el-input v-model="passphraseInput" autocomplete="new-password" :placeholder="current.has_private_key_passphrase ? t('launcher.savedKeepEmpty') : t('launcher.passphraseNew')" show-password />
                   <el-select v-model="passphraseAction">
                     <el-option :label="t('launcher.secretKeep')" value="keep" />
                     <el-option :label="t('launcher.secretReplace')" value="replace" />
@@ -241,7 +241,7 @@
               <el-form-item :label="t('launcher.healthURL')"><el-input v-model="current.health_check_url" :placeholder="t('launcher.placeholder.healthURL')" /></el-form-item>
               <el-form-item class="span-2" :label="t('launcher.securityToken')">
                 <div class="secret-edit">
-                  <el-input v-model="securityTokenInput" :placeholder="current.has_security_token ? t('launcher.savedKeepEmpty') : t('launcher.securityTokenNew')" show-password />
+                  <el-input v-model="securityTokenInput" autocomplete="new-password" :placeholder="current.has_security_token ? t('launcher.savedKeepEmpty') : t('launcher.securityTokenNew')" show-password />
                   <el-select v-model="securityTokenAction">
                     <el-option :label="t('launcher.secretKeep')" value="keep" />
                     <el-option :label="t('launcher.secretReplace')" value="replace" />
@@ -655,9 +655,9 @@ const isDirty = computed(() => {
   const leftX11 = { ...defaultX11Config(), ...source.x11 }
   const rightX11 = { ...defaultX11Config(), ...target.x11 }
   if ((Object.keys(leftX11) as (keyof typeof leftX11)[]).some(key => leftX11[key] !== rightX11[key])) return true
-  if (passwordInput.value) return true
-  if (passphraseInput.value) return true
-  if (securityTokenInput.value) return true
+  if (passwordInput.value || passwordAction.value === 'clear') return true
+  if (passphraseInput.value || passphraseAction.value === 'clear') return true
+  if (securityTokenInput.value || securityTokenAction.value === 'clear') return true
   return false
 })
 
@@ -826,13 +826,14 @@ async function newProfile() {
   logs.value = []
 }
 
-async function selectProfile(profile: Profile) {
-  if (Date.now() < suppressProfileClickUntil) return
-  if (profile.id === current.id) return
-  if (!(await confirmDiscardChanges())) return
+async function selectProfile(profile: Profile): Promise<boolean> {
+  if (Date.now() < suppressProfileClickUntil) return false
+  if (profile.id === current.id) return true
+  if (!(await confirmDiscardChanges())) return false
   snapshotDraft()
   applyProfile(profile)
   // Log stream will auto-reconnect via watch on current.id
+  return true
 }
 
 function startProfileDrag(profile: Profile, event: DragEvent) {
@@ -899,14 +900,17 @@ async function dropProfile(target: Profile) {
   }
 }
 
-function openProfileMenu(profile: Profile, event: MouseEvent) {
+async function openProfileMenu(profile: Profile, event: MouseEvent) {
   suppressProfileClickUntil = 0
-  selectProfile(profile)
+  closeProfileMenu()
   const menuWidth = 190
   const menuHeight = 122
+  const x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuWidth - 8))
+  const y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuHeight - 8))
+  if (!(await selectProfile(profile))) return
   profileMenu.profileID = profile.id
-  profileMenu.x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuWidth - 8))
-  profileMenu.y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuHeight - 8))
+  profileMenu.x = x
+  profileMenu.y = y
   profileMenu.visible = true
 }
 
@@ -930,6 +934,7 @@ async function duplicateProfileFromMenu() {
   const profile = menuProfile.value
   closeProfileMenu()
   if (!profile) return
+  if (!(await confirmDiscardChanges())) return
   try {
     const name = t('launcher.copyName', { name: profile.name || t('launcher.unnamed') })
     const created = await postJSON<Profile>('/api/profiles/duplicate', { id: profile.id, name })
@@ -1068,8 +1073,18 @@ async function withHostKey<T>(path: string, payload: Record<string, unknown>) {
   }
 }
 
+async function ensureChangesResolved(): Promise<boolean> {
+  if (!(await confirmDiscardChanges())) return false
+  if (isDirty.value && current.id) {
+    const saved = profiles.value.find(profile => profile.id === current.id)
+    if (saved) applyProfile(saved)
+  }
+  return true
+}
+
 async function testProfile() {
   if (!current.id) return ElMessage.warning(t('launcher.warnSaveFirst'))
+  if (!(await ensureChangesResolved())) return
   try {
     await withHostKey('/api/profile-test', { id: current.id })
     ElMessage.success(t('launcher.sshTestPassed'))
@@ -1080,8 +1095,9 @@ async function testProfile() {
   }
 }
 
-function openTerminal() {
+async function openTerminal() {
   if (!current.id || isLocalProfile.value) return
+  if (!(await ensureChangesResolved())) return
   const url = `/terminal?profile=${encodeURIComponent(current.id)}`
   if (window.parent && window.parent !== window) {
     window.parent.postMessage({ type: 'chemssh-launcher:new-tab', url }, window.location.origin)
@@ -1103,6 +1119,7 @@ function setProfileStarting(id: string, starting: boolean) {
 
 async function startSession() {
   if (!current.id) return ElMessage.warning(t('launcher.warnSaveFirst'))
+  if (!(await ensureChangesResolved())) return
   const id = current.id
   if (startingProfileIds.value.has(id)) return
   setProfileStarting(id, true)

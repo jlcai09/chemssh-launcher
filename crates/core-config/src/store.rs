@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -39,22 +40,27 @@ pub trait ProfileStore: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct FileStore {
     pub path: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl FileStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn duplicate(&self, id_or_name: &str) -> Result<Profile, ConfigError> {
-        let mut copy = self.get(id_or_name)?;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copy = self.get_unlocked(id_or_name)?;
         copy.id = new_id();
         copy.name = format!("{} (Copy)", copy.name);
         // Never claim secrets are saved on a duplicated profile; user must set them explicitly.
         copy.has_password = false;
         copy.has_private_key_passphrase = false;
         copy.has_security_token = false;
-        self.save(copy)
+        self.save_unlocked(copy)
     }
 
     /// Exports profiles as JSON without any secret values (flags reset to false).
@@ -76,6 +82,7 @@ impl FileStore {
 
     /// Imports profiles from JSON, validating each entry and stripping secret flags.
     pub fn import_json(&self, raw_json: &str) -> Result<Vec<Profile>, ConfigError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let parsed: FileData = serde_json::from_str(raw_json)?;
         let mut imported = Vec::with_capacity(parsed.profiles.len());
         for mut profile in parsed.profiles {
@@ -85,10 +92,37 @@ impl FileStore {
             profile.has_private_key_passphrase = false;
             profile.has_security_token = false;
             profile.validate()?;
-            let saved = self.save(profile)?;
+            let saved = self.save_unlocked(profile)?;
             imported.push(saved);
         }
         Ok(imported)
+    }
+
+    fn get_unlocked(&self, id_or_name: &str) -> Result<Profile, ConfigError> {
+        let data = self.load()?;
+        for p in data.profiles {
+            if p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name) {
+                return Ok(p);
+            }
+        }
+        Err(ConfigError::ProfileNotFound(id_or_name.to_string()))
+    }
+
+    fn save_unlocked(&self, mut profile: Profile) -> Result<Profile, ConfigError> {
+        profile.local_proxy = profile.local_proxy.normalized();
+        profile.x11 = profile.x11.normalized();
+        if profile.id.is_empty() {
+            profile.id = new_id();
+        }
+
+        let mut data = self.load()?;
+        if let Some(existing) = data.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            data.profiles.push(profile.clone());
+        }
+        self.persist(data)?;
+        Ok(profile)
     }
 
     fn load(&self) -> Result<FileData, ConfigError> {
@@ -121,37 +155,22 @@ impl FileStore {
 
 impl ProfileStore for FileStore {
     fn list(&self) -> Result<Vec<Profile>, ConfigError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(self.load()?.profiles)
     }
 
     fn get(&self, id_or_name: &str) -> Result<Profile, ConfigError> {
-        let data = self.load()?;
-        for p in data.profiles {
-            if p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name) {
-                return Ok(p);
-            }
-        }
-        Err(ConfigError::ProfileNotFound(id_or_name.to_string()))
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.get_unlocked(id_or_name)
     }
 
-    fn save(&self, mut profile: Profile) -> Result<Profile, ConfigError> {
-        profile.local_proxy = profile.local_proxy.normalized();
-        profile.x11 = profile.x11.normalized();
-        if profile.id.is_empty() {
-            profile.id = new_id();
-        }
-
-        let mut data = self.load()?;
-        if let Some(existing) = data.profiles.iter_mut().find(|p| p.id == profile.id) {
-            *existing = profile.clone();
-        } else {
-            data.profiles.push(profile.clone());
-        }
-        self.persist(data)?;
-        Ok(profile)
+    fn save(&self, profile: Profile) -> Result<Profile, ConfigError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(profile)
     }
 
     fn delete(&self, id_or_name: &str) -> Result<(), ConfigError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = self.load()?;
         let pos = data
             .profiles
@@ -163,6 +182,7 @@ impl ProfileStore for FileStore {
     }
 
     fn reorder(&self, ids: &[String]) -> Result<(), ConfigError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = self.load()?;
         let by_id: HashMap<String, Profile> = data
             .profiles
