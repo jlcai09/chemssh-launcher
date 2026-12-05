@@ -1,6 +1,6 @@
 # ChemSSH Launcher 0.4.0 开发规范与执行手册（Tauri v2 + Rust + Vue + pnpm）
 
-> **用途说明**：本文档用于指导 AI 编程助手（如 DeepSeek）在 `tauri` 分支上开发 `chemssh-launcher` `0.4.0` 版本。
+> **用途说明**：本文档是 `chemssh-launcher` `0.4.0` 在 `tauri` 分支上从 Go 迁移至 Tauri v2 时的开发规范与执行手册（Phase 0 ~ Phase 5 迁移已完成，保留作为架构演进参考；最新架构与构建说明以根目录 `README.md` / `README.zh-CN.md` / `AGENTS.md` 为准）。
 > **核心架构**：**Tauri v2 + Rust 后端（Cargo Workspace）+ 复用现有 Vue 3 前端 + pnpm 包管理**。
 
 ---

@@ -2,53 +2,31 @@
 
 [English](README.md) | 中文
 
-ChemSSH Launcher 是 ChemSSH 的桌面启动器和文件传输辅助工具。它可以通过 SSH 在远程服务器上启动 ChemSSH，建立本地端口转发，在浏览器或 Windows WebView2 内嵌窗口里打开 ChemSSH，并提供独立的 SFTP 文件管理页面。
+> [!NOTE]
+> **架构迁移提示（0.4.0+）**：从 **0.4.0** 版本开始，ChemSSH Launcher 已从 Go 迁移至 **Rust + Tauri v2**（Cargo Workspace 后端 + Vue 3 前端，使用 `pnpm` 管理前端依赖）。原有的 `profiles.json`、`known_hosts` 和 `settings.json` 保持兼容，首次启动时会自动将旧版逐条保存在系统凭据管理器中的密码迁移至新的信封加密库并清理旧条目。
 
-运行时它是一个 Go 单文件程序。除非你使用本地调试 profile，否则不需要本机安装 Python、Electron、系统 `ssh` 命令或 ChemSSH。
+ChemSSH Launcher 是 ChemSSH 的桌面启动器、SSH 终端与 SFTP 文件管理辅助工具。它可以通过 SSH 在远程服务器上安装或启动 ChemSSH，建立本地端口转发，在一体化多标签桌面窗口中打开 ChemSSH，并提供独立的终端与 SFTP 文件管理页面。
+
+运行时它是原生 Rust + Tauri v2 桌面程序。除非你使用本地调试 profile，否则不需要本机安装 Python、Electron、系统 `ssh` 命令或 ChemSSH。
 
 ## 安装
 
-可以直接使用已经构建好的可执行文件，也可以从源码构建。
+可以直接从 GitHub Releases（或 Actions 构建产物）下载可执行文件，也可以从源码构建。
 
-Windows 常见可执行文件：
+Windows 常见构建产物：
 
-- `chemssh-launcher.exe`：使用系统浏览器的普通版本。
-- `chemssh-launcher-webview2.exe`：可选 WebView2 版本，会用内嵌窗口打开 Launcher 和 ChemSSH。
+- `chemssh-launcher-tauri.exe`：独立便携单文件可执行程序（内置一键自更新）。
+- NSIS / MSI 安装包（位于 `target/release/bundle/`）。
 
-WebView2 版本要求运行机器安装 Microsoft Edge WebView2 Runtime。Windows 10/11 通常已经预装。
+Windows 下 Tauri v2 桌面窗口依赖 Microsoft Edge WebView2 Runtime，Windows 10/11 通常已预装。
 
-[源码构建（开发者）](#development-guide)：环境准备、依赖安装、编译命令及常见错误请直接查看后面的开发指南。
+[源码构建（开发者）](#development-guide)：Rust、Node.js/`pnpm` 环境准备与 Tauri v2 构建命令请查看后面的开发指南。
 
 ## 启动
 
-双击可执行文件，或运行：
+直接双击可执行文件（Windows 下为 `chemssh-launcher-tauri.exe`），或在终端中运行。
 
-```bash
-chemssh-launcher
-```
-
-程序会在 `127.0.0.1` 的随机可用端口启动本地 GUI 服务，并打开 Launcher 页面。页面中可以创建 profile、保存 SSH secret、测试连接、启动 ChemSSH、停止转发或远程服务、打开 SFTP、查看日志、导入/导出 profile、管理配置和缓存目录。
-
-WebView2 版本：
-
-```bash
-chemssh-launcher-webview2.exe
-```
-
-常用 GUI 参数：
-
-```bash
-chemssh-launcher --browser
-chemssh-launcher --webview
-chemssh-launcher --devtools
-chemssh-launcher --version
-```
-
-环境变量：
-
-- `CHEMSSH_LAUNCHER_WEBVIEW=1` 或 `0`：在支持 WebView 的构建中启用或关闭内嵌模式。
-- `CHEMSSH_LAUNCHER_DEVTOOLS=1`：调试 WebView2 页面时启用 DevTools。
-- `CHEMSSH_LAUNCHER_VAULT_PASSWORD=...`：设置后强制改用本地加密 vault（即使系统凭证管理器可用；此时不会读取 keyring 中已保存的 secret）。
+启动后会直接进入多标签 `/shell` 桌面工作区，第一个固定标签页为启动器页面。页面中可以创建 profile、保存加密 SSH 凭据、一键安装/更新远端 ChemSSH、测试连接、启动 ChemSSH、停止转发或远程服务、打开 SSH 终端与 SFTP、查看日志、导入/导出 profile、检查启动器更新以及管理配置和缓存目录。
 
 ## 第一次使用
 
@@ -67,14 +45,11 @@ chemssh-launcher --version
 - 在同一个远程 shell session 中执行多行 pre-start/start 命令。
 - SSH 本地端口转发、本地/远程端口检查、本地可用端口建议。
 - 可选反向通道：让远程机器使用本机运行的网络代理，包括 ChemSSH 自己的终端标签页（见 [本机网络代理](#本机网络代理)）。
-- 系统浏览器模式和可选 Windows WebView2 模式。
-- 多标签 `/shell` 工作区，第一个固定标签页即启动器页面；点击 `+` 打开空白标签页，并提供启动器、终端、SFTP、后台四个入口。
-- 面向内嵌 ChemSSH 的同源代理（`/<profile-name>/chemssh`，裸 `/chemssh` 亦可用），包括 WebView2 友好的文件拖拽。
-- 远程 profile 和本地调试 profile。
-- 服务器配置侧栏支持拖拽排序；右键可复制、删除配置，或将远程服务器直接用 SFTP 打开。
-- 按 profile 记录日志，同时提供 launcher/backend 日志，支持关键字过滤、复制全部与导出。
-- 系统凭证管理器保存 secret，加密 vault 兜底，OpenSSH 兼容 `known_hosts`。
-- 独立 SSH 调试终端 `/terminal`，无需先安装 ChemSSH；采用类似 Xshell 的布局，左侧服务器栏可直接连接。
+- 原生 Tauri v2 桌面宿主与多标签 `/shell` 工作区，第一个固定标签页即启动器页面；点击 `+` 打开空白标签页，并提供启动器、终端、SFTP、后台四个入口。
+- 远端一键安装、更新与修复 ChemSSH（来自 GitHub Release，支持 pip 镜像源预设默认阿里云、GitHub 下载加速前缀、SHA-256 校验，并按系统支持情况顺带尝试安装可选 `flashtraj`）。
+- 内置 Windows 便携版自更新器：支持启动自动检查更新（可在后台页关闭）、官方直连短超时自动探测与加速源回退、SHA-256 校验及退出后原子替换重启。
+- 信封加密本地凭据库（`secrets.vault.json`，AES-256-GCM），系统凭据管理器仅托管单个随机根密钥，启动时自动迁移并清理旧版逐条系统凭据；配套 OpenSSH 兼容 `known_hosts`。
+- 独立 SSH 终端 `/terminal`（从启动器打开时自动复用已有终端标签页），采用类似 Xshell 的服务器侧栏与左下角内嵌 SFTP 侧栏（支持拖动调整「名称 / 大小 / 修改时间」三列列宽）。
 - 从系统文件管理器拖拽文件/文件夹到 SSH 终端，或使用底部状态栏的上传按钮，通过 SFTP 上传并显示进度环。
 - 独立 SFTP 页面 `/sftp`。
 - 类似 Xftp 的左右双窗格文件管理，每个窗格可打开本地或远程多标签，支持把多选的文件和文件夹直接拖到系统。
@@ -177,7 +152,7 @@ Launcher 还会在远程 shell 的 `PATH` 中安装临时的 `sz`/`rz` shim，�
 
 ### 转发 X11 到本机 X Server
 
-远程 profile 可为新开的 Launcher SSH 终端启用 **X11 转发**。Go SSH 后端在启动 shell 前申请转发，校验传入的 X11 认证，并把图形通信送到本机 X Server。远端 SSH 服务负责设置 `DISPLAY`，无需在预启动命令中硬编码。图形窗口由 VcXsrv 或其他本机 X Server 显示，不会嵌在终端画布内。
+远程 profile 可为新开的 Launcher SSH 终端启用 **X11 转发**。Rust SSH 后端（`russh`）在启动 shell 前申请转发，校验传入的 X11 认证，并把图形通信送到本机 X Server。远端 SSH 服务负责设置 `DISPLAY`，无需在预启动命令中硬编码。图形窗口由 VcXsrv 或其他本机 X Server 显示，不会嵌在终端画布内。
 
 请先自行启动 VcXsrv 或其他本机 X Server，再打开 Launcher SSH 终端。Launcher 只向已运行的 X Server 转发，不启动或管理 X Server。勾选 **X11 转发**，并将本机 TCP Display 设为服务器实际使用的显示地址（默认 `127.0.0.1:0`）。X Server 需在该地址接受来自 Launcher 的 TCP 连接。
 
@@ -336,20 +311,14 @@ http://127.0.0.1:8888
 - macOS: `~/Library/Application Support/ChemSSHLauncher/profiles.json`
 - Linux: `~/.config/chemssh-launcher/profiles.json`
 
-密码、私钥 passphrase 和安全令牌不会写入 `profiles.json`。默认保存到系统凭证管理器：
+密码、私钥 passphrase 和安全令牌绝不会写入 `profiles.json`。从 0.4.0 起采用**信封加密**方案：
 
-- service: `chemssh-launcher`
-- username: `<profile-id>:password`
-- username: `<profile-id>:key-passphrase`
-- username: `<profile-id>:security-token`
-
-如果系统凭证管理器不可用，可以设置 `CHEMSSH_LAUNCHER_VAULT_PASSWORD` 改用本地加密 vault（只要设置了该变量就会强制使用 vault，不存在自动回退；keyring 中已保存的 secret 不会迁移过来）：
-
-- Windows: `%AppData%\ChemSSHLauncher\vault.json`
-- macOS: `~/Library/Application Support/ChemSSHLauncher/vault.json`
-- Linux: `~/.config/chemssh-launcher/vault.json`
-
-vault 密码不会被程序保存。
+- 所有凭据统一使用 **AES-256-GCM** 加密并原子写入独立的本地加密库文件：
+  - Windows: `%AppData%\ChemSSHLauncher\secrets.vault.json`
+  - macOS: `~/Library/Application Support/ChemSSHLauncher/secrets.vault.json`
+  - Linux: `~/.config/chemssh-launcher/secrets.vault.json`
+- 系统凭据管理器中仅保存 **1 个随机 256-bit 根密钥**（`chemssh-launcher:vault-master-key`），首次生成后永不覆写。
+- 启动时（以及按需读取时）会自动将旧版 Go / 0.3.x 保存在系统凭据管理器中的逐条凭据（`chemssh-launcher:<profile-id>:<key>`）迁移到 `secrets.vault.json`，确认落盘后再删除旧条目。
 
 SSH host key 保存为 OpenSSH 兼容格式：
 
@@ -357,7 +326,7 @@ SSH host key 保存为 OpenSSH 兼容格式：
 - macOS: `~/Library/Application Support/ChemSSHLauncher/known_hosts`
 - Linux: `~/.config/chemssh-launcher/known_hosts`
 
-配置目录中还保存 `client_identity.json`：Launcher 的稳定 client id，代理 ChemSSH 时通过 `X-ChemSSH-Client-Id` 头发送（终端 WebSocket 走 `client_id` 查询参数），让 ChemSSH 按客户端隔离会话缓存。`settings.json` 保存界面偏好，例如界面语言（`system`、`zh` 或 `en`）。
+配置目录中还保存 `client_identity.json`（代理 ChemSSH 时通过 `X-ChemSSH-Client-Id` 头发送的稳定客户端 ID）以及 `settings.json`（界面语言、终端字号/回滚行数、`auto_check_updates` 等偏好设置）。
 
 WebView2 数据目录和临时 SFTP 打开缓存目录可以在 Backend 页面查看。Windows 上缓存清理可能被文件锁阻塞；Launcher 会记录 pending marker，并在下次启动时继续尝试。
 
@@ -378,30 +347,25 @@ Launcher 的本地 GUI API 对写操作（非 GET 请求）有额外保护：每
 <details>
 <summary>架构概览（开发者）</summary>
 
-项目由 Go 后端、嵌入式 Vue 前端、SSH/SFTP 客户端和可选 WebView2 宿主组成：
+从 0.4.0 开始，项目采用 **Rust Cargo Workspace + Tauri v2** 桌面宿主搭配 Vue 3 前端：
 
 ```text
-chemssh-launcher executable
-  Go GUI server on 127.0.0.1:<random>
-    Vue app: /, /shell, /terminal, /sftp, /launcher-logs
-    Profile/session APIs: /api/profiles, /api/profiles/reorder, /api/profiles/duplicate, /api/session/*, /api/session/shell/*
-    UI settings API: /api/ui-settings
-    SFTP/local file APIs: /api/sftp/*, /api/local/*
-    ChemSSH proxy: /<profile-name>/chemssh (bare /chemssh also accepted)
-    ChemSSH bridge: /api/chemssh-bridge/*
-  SSH client
-    remote command startup
-    interactive PTY shell
-    local port forwarding
-    host-key verification
-  SFTP client manager
-    reusable SFTP tabs
-    dedicated bridge SFTP session
-    open-cache sync watcher
-  Browser or WebView2 host
+chemssh-launcher-tauri 可执行程序（Tauri v2 + Rust）
+  Vue 3 前端（由 pnpm + Vite 构建到 frontend/dist）
+    页面：/（启动器）、/shell、/terminal、/sftp、/launcher-logs（后台）
+    IPC 桥接：frontend/src/tauriBridge.ts -> Tauri invoke() 与 Channel 推流
+  Rust 核心 Crates（Cargo Workspace）
+    core-config:    Profile、默认值、路径、UI 设置与原子写入 FileStore
+    core-secret:    EnvelopeVaultStore（AES-256-GCM）+ 系统根密钥 + 旧凭据自动迁移
+    core-ssh:       russh 异步 SSH、host-key、PTY、正向/反向隧道、X11、代理桥接
+    core-transfer:  russh-sftp 文件操作、断点续传/重试队列、跨服直拷、压缩解压
+    core-session:   端口占用检测、健康检查与会话状态
+    core-installer: 远端 ChemSSH 一键安装/更新/修复（含可选 flashtraj）
+    win-native:     Windows OLE 异步拖出与系统文件图标
+  Tauri v2 桌面壳（src-tauri/）
+    Profile、会话、终端、SFTP、安装器与自更新器命令层
+    内嵌 ChemSSH 本地回环 HTTP 反向代理（/<profile-name>/chemssh）
 ```
-
-前端使用 Vue 3、TypeScript、Vite 和 Element Plus。生产构建输出到 `internal/gui/static/vue/`，再嵌入到 Go 可执行文件中。
 
 </details>
 
@@ -409,24 +373,19 @@ chemssh-launcher executable
 <summary>目录结构（开发者）</summary>
 
 ```text
-cmd/chemssh-launcher/      CLI 入口和 Windows resource object
-frontend/                 Vue 3 前端、Vite 配置、package 配置
-frontend/src/views/       Launcher、SFTP、Shell、Terminal、Backend 页面
-internal/app/             应用/session 辅助逻辑
-internal/browser/         浏览器和 OS 文件打开辅助
-internal/chemssh/         ChemSSH identity 读取
-internal/config/          Profile、默认值、路径和应用目录
-internal/fileicon/        系统/fallback 文件图标服务
-internal/gui/             本地 GUI HTTP server、API、proxy、bridge、SFTP/本地文件处理
-internal/netcheck/        端口和 health check
-internal/secret/          系统 keyring、加密 vault、测试用 memory store
-internal/sftpclient/      SFTP session 管理和文件操作
-internal/sshclient/       SSH 认证、host key、tunnel、远程命令
-internal/version/         版本源文件和测试
-internal/webview/         可选 WebView2 集成
-tools/build/              前端、资源和 Go binary 的构建编排
-winres/                   Windows 图标和版本资源元数据
-idea/                     本地开发笔记（已在 .gitignore 中，不随仓库分发）
+Cargo.toml                Rust Workspace 根配置
+crates/core-config/       Profile、默认值、路径、UI 设置与 FileStore
+crates/core-secret/       EnvelopeVaultStore、系统 KeyringStore、VaultStore、MemoryStore
+crates/core-ssh/          russh 客户端、host-key、PTY shell、隧道、X11 与代理桥接
+crates/core-transfer/     SFTP 操作、传输队列、压缩解压与打开缓存同步
+crates/core-session/      端口检查与健康探测
+crates/core-installer/    远端 ChemSSH 清单、选项与 POSIX 安装脚本
+crates/win-native/        Windows OLE 异步拖出与系统文件图标
+src-tauri/                Tauri v2 桌面壳、IPC 命令、ChemSSH 代理与自更新器
+frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js（pnpm）
+docs/                     设计与迁移规范文档（如 tauri-0.4.0-spec.md）
+.github/workflows/        CI（tauri-ci.yml）与 GitHub Release（tauri-release.yml）
+cmd/, internal/           旧版 Go（0.3.x）实现，保留作为行为参考
 ```
 
 </details>
@@ -437,158 +396,56 @@ idea/                     本地开发笔记（已在 .gitignore 中，不随仓
 
 ### 构建前准备
 
-- 安装 Go 1.23 或更新版本，以及 Node.js（建议 22 或更新版本）和随附的 npm，并将它们加入 `PATH`。安装后重新打开终端。
-- 获取完整仓库，在包含 `go.mod`、`frontend/` 和 `tools/` 的仓库根目录执行下列命令。
-- 首次安装依赖需要能访问 Go 模块代理和 npm registry。构建需要 Node.js/npm，但生成的可执行文件运行时不需要它们。
-- WebView2 是 Windows 专用版本，运行它需要 Microsoft Edge WebView2 Runtime；普通浏览器版不需要该 Runtime。
+- 安装 **Rust** stable 工具链（`rustup` / `cargo`）、**Node.js** 22+ 与 **pnpm**（11.x）。
+- Windows：需安装 Microsoft Visual Studio C++ Build Tools 和 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装）。
+- Linux：需安装 Tauri v2 系统依赖（`build-essential`、`pkg-config`、`libssl-dev`、`libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`libxdo-dev`）。
 
-### Windows / PowerShell：首次完整构建
+### 构建与测试命令
 
-以下命令均从**仓库根目录**执行。使用 `npm.cmd` 可以避免 PowerShell 因执行策略拦截 `npm.ps1`。
-
-```powershell
-# 1. 确认工具可用
-go version
-node --version
-npm.cmd --version
-
-# 2. 安装锁定版本的前端依赖（必须包含开发依赖）
-npm.cmd --prefix frontend ci --include=dev
-
-# 3. 下载 Go 依赖
-go mod download
-
-# 4. 可选：预装 Windows 图标和版本资源生成工具
-go install github.com/tc-hib/go-winres@v0.3.3
-
-# 5. 构建 WebView2 无控制台版本
-go run ./tools/build --webview2 --windowsgui
-
-# 6. 启动生成的程序
-.\chemssh-launcher-webview2.exe
-```
-
-每一步成功后再执行下一步，尤其是前端依赖安装失败时，不要继续构建。`npm ci` 按 `frontend/package-lock.json` 安装依赖，并重建 `frontend/node_modules/`；首次获取源码、锁文件更新或依赖缺失时都应执行。`vue-tsc`、TypeScript 和 Vite 都是构建所需的开发依赖，不能使用 `--omit=dev`。`--include=dev` 也可避免 `NODE_ENV=production` 等配置导致这些依赖被省略。无需全局安装 `vue-tsc`。
-
-构建工具**不会自动安装前端依赖**。它会读取 `internal/version/VERSION`、同步 `winres/winres.json`、执行前端类型检查和构建、在 Windows 上按需生成资源，最后编译 Go 程序。前端产物位于 `internal/gui/static/vue/`，会嵌入可执行文件。
-
-`go-winres` 是可选预装工具，不能代替 npm 依赖安装。如果它不在 `PATH` 中，构建工具会自动回退到 `go run github.com/tc-hib/go-winres@v0.3.3`，需要时会联网下载。需要预先准备资源工具时，可检查 `go env GOBIN`；未设置时检查 `go env GOPATH` 下的 `bin` 目录，并将实际安装目录加入 `PATH`。这不代表首次构建可以完全离线，其他 Go/npm 依赖也必须事先准备好。
-
-### 选择构建版本与输出位置
-
-安装依赖后，在仓库根目录选择一条构建命令即可：
-
-```powershell
-# 浏览器版，带控制台（便于调试）
-go run ./tools/build
-
-# 浏览器版，无控制台
-go run ./tools/build --windowsgui
-
-# WebView2 版，带控制台（便于调试启动问题）
-go run ./tools/build --webview2
-
-# WebView2 版，无控制台（推荐日常使用）
-go run ./tools/build --webview2 --windowsgui
-```
-
-Windows 下默认产物在仓库根目录：普通版为 `chemssh-launcher.exe`，WebView2 版为 `chemssh-launcher-webview2.exe`。构建不会自动启动程序。可以用 `-o` 指定输出路径：
-
-```powershell
-go run ./tools/build --webview2 --windowsgui -o chemssh-launcher-custom.exe
-```
-
-构建工具默认启用优化（`-trimpath -ldflags="-s -w"`）；调试时可加 `--no-optimize`，并省略 `--windowsgui` 以保留控制台日志。修改前端源码后，重新执行构建命令即可；只在依赖变化或缺失时重新安装依赖。
-
-### macOS / Linux：浏览器版
-
-在仓库根目录执行；不要使用 Windows 专用的 `--webview2` 和 `--windowsgui`：
+以下命令均从**仓库根目录**执行：
 
 ```bash
-npm --prefix frontend ci --include=dev
-go mod download
-go run ./tools/build
-./chemssh-launcher
+# 1. 安装锁定版本的前端依赖
+pnpm --dir frontend install --frozen-lockfile
+
+# 2. 前端类型检查、生产构建与单元测试
+pnpm --dir frontend run build
+pnpm --dir frontend test
+
+# 3. Rust Workspace 检查与单元测试
+cargo check --workspace
+cargo test --workspace
+
+# 4. 打包 Tauri v2 桌面程序（产物在 target/release/ 与 target/release/bundle/）
+pnpm --dir frontend exec tauri build
 ```
 
-### 常见构建错误
+本地热重载开发：
 
-- **`'vue-tsc' 不是内部或外部命令` / `vue-tsc: not found`**：通常是前端依赖尚未安装，或安装时跳过了开发依赖。`go-winres` 只负责 Windows 资源，无法解决此错误。在仓库根目录执行以下命令，并确认第一条成功后再构建：
-
-  ```powershell
-  npm.cmd --prefix frontend ci --include=dev
-  go run ./tools/build --webview2 --windowsgui
-  ```
-
-- **找不到 `go`、`node` 或 `npm.cmd`**：检查安装和 `PATH`，重新打开终端，再运行版本检查命令。若 PowerShell 提示 `npm.ps1` 无法加载，使用本文的 `npm.cmd`，无需修改系统执行策略。
-- **`npm ci` 提示锁文件与 `package.json` 不一致**：先确认使用同一份源码中的两个文件。如果是主动修改了依赖，运行 `npm.cmd --prefix frontend install --include=dev` 更新锁文件并一并提交；正常源码构建应保留锁文件并使用 `npm ci`。
-- **依赖下载超时或失败**：先解决 Go 模块代理、npm registry 或本机网络访问问题，重新完成安装后再构建；不要删除锁文件或全局安装 `vue-tsc` 来绕过失败。
-
-### 开发与检查
-
-以下命令也从仓库根目录执行：
-
-```powershell
-# 仅检查类型并构建前端（macOS/Linux 将 npm.cmd 换成 npm）
-npm.cmd --prefix frontend run build
-
-# Go 测试
-go test ./...
-
-# Windows WebView2 相关测试
-go test -tags webview2 ./internal/webview
-
-# 启动 Vite 开发服务
-npm.cmd --prefix frontend run dev
+```bash
+pnpm --dir frontend exec tauri dev
 ```
-
-Vite 开发服务不会自动更新 Go 程序内嵌的资源。测试打包后的程序前，请重新执行 `go run ./tools/build`（或对应的 WebView2 构建命令）。
 
 <details>
-<summary>CLI 辅助命令（开发者）</summary>
+<summary>版本与发布管理（开发者）</summary>
 
-GUI 是主要入口，CLI 保留用于调试和自动化：
+升级发布版本号时，同步更新以下两处：
 
-```bash
-chemssh-launcher profile list
-chemssh-launcher profile add
-chemssh-launcher profile edit <name-or-id>
-chemssh-launcher profile delete <name-or-id>
-chemssh-launcher profile test <name-or-id>
-chemssh-launcher start <name-or-id>
-```
+- `Cargo.toml`（`[workspace.package].version`）
+- `src-tauri/tauri.conf.json`（`version`）
 
-</details>
-
-<details>
-<summary>版本管理（开发者）</summary>
-
-版本号只需要修改：
-
-```text
-internal/version/VERSION
-```
-
-`go run ./tools/build` 会把版本同步到 Windows 资源信息中。版本号会显示在 Backend 页面，也可以用命令查看：
-
-```bash
-chemssh-launcher --version
-```
-
-发布前请确认 `internal/version/VERSION` 已更新，并与 git tag、提交信息保持一致（构建工具只会同步 `winres/winres.json`，不会自动修改 VERSION）。
+推送 `v*` Tag（或在 GitHub Actions 手动运行 `.github/workflows/tauri-release.yml`）会自动构建 Windows 便携 `.exe` 与安装包、计算 SHA-256 并生成 `launcher-latest.json`，一并发布到 GitHub Release 供启动器内置自更新器拉取。
 
 </details>
 
 <details>
 <summary>已知限制和注意事项</summary>
 
-- 运行时是单文件程序，但源码构建需要 Node/npm，因为当前前端是 Vue/Vite 应用。
+- 运行时为原生 Tauri v2 可执行程序；Node.js/`pnpm` 与 Rust 仅在源码构建时需要。
 - SFTP 只适用于远程 profile。本地 profile 用于本地 ChemSSH 调试，不提供 SSH/SFTP。
-- Bridge 文件打开依赖当前 active proxied ChemSSH session，并且 ChemSSH identity 中需要有 `workspace_root`。
-- Launcher 只能停止自己启动的 ChemSSH，或能通过 ChemSSH identity 识别 PID 的服务。如果 PID 读取失败，停止服务时可能留下远程 ChemSSH 进程。
-- 远程和本地递归删除由后端支持，删除确认需要仔细阅读。
-- 临时 SFTP open cache 清理可能被 Windows 文件锁阻塞；这属于环境清理问题，不一定表示测试或代码失败。
-- Launcher 依赖页面心跳判断前端是否还在运行：Launcher 页面关闭后（约 75 秒无心跳 + 10 秒宽限），会自动停止会话、关闭 tunnel/SFTP/bridge 并退出。
-- `go.sum` 应提交到仓库。它用于锁定 Go 依赖校验和，保证构建可复现，并降低依赖被篡改的风险。
+- 内置一键自更新当前面向 Windows 便携单文件版（`chemssh-launcher-tauri.exe`）。
+- Bridge 文件打开依赖当前活跃的 ChemSSH 代理会话，以及可读的 `workspace_root`。
+- 临时 SFTP 打开缓存清理在 Windows 上可能受文件锁影响，程序会在下次启动时重试。
+- `Cargo.lock` 与 `frontend/pnpm-lock.yaml` 已提交到仓库，用于锁定依赖版本确保构建可复现。
 
 </details>

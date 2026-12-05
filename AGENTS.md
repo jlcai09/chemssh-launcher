@@ -2,17 +2,17 @@
 
 ## Project Purpose
 
-This project is a standalone ChemSSH launcher written in Go. It should produce a small single-file executable that can connect to a remote server over SSH, run ChemSSH there, create a local SSH tunnel, check the local URL, and open the browser.
+This project is a standalone ChemSSH desktop launcher written in **Rust + Tauri v2** (migrated from Go starting in **v0.4.0**), paired with a Vue 3 + TypeScript + Element Plus + xterm.js frontend (`pnpm`). It produces a native desktop executable that can install/start ChemSSH on a remote server over SSH, create local/reverse SSH tunnels, provide an integrated SSH terminal and SFTP manager, and self-update on Windows.
 
-The launcher exists because ChemSSH is usually run on a remote Linux server or HPC login node while the browser runs locally. Users should not need to manually open two SSH sessions.
+The launcher exists because ChemSSH is usually run on a remote Linux server or HPC login node while the browser/UI runs locally. Users should not need to manually open multiple SSH sessions.
 
 ## Core Direction
 
-- Language: Go.
-- SSH implementation: `golang.org/x/crypto/ssh`.
-- Runtime dependencies: no Python, no Node, no system `ssh` requirement.
-- Output: one executable per platform via `go build`.
-- First UI: CLI or simple terminal UI. Keep code structured so GUI can be added later.
+- Backend language: **Rust** (Cargo Workspace under `crates/` + `src-tauri/`).
+- Desktop shell: **Tauri v2** (`tauri = "2"`), reusing the Vue 3 frontend (`frontend/`, built with `pnpm`).
+- SSH/SFTP implementation: `russh` and `russh-sftp` (pure Rust async, no system `ssh` requirement).
+- Runtime dependencies: no Python, no Node, no Electron, no system `ssh` requirement.
+- Legacy Go code (`cmd/`, `internal/`, `tools/build/`) from v0.3.x is retained only as behavioral reference.
 
 
 ## Encoding
@@ -105,22 +105,13 @@ Do not store raw passwords or passphrases in this struct.
 
 Secrets must be encrypted at rest.
 
-Preferred implementation:
+Current implementation (`crates/core-secret`):
 
-- Use an OS credential store library such as `github.com/zalando/go-keyring`.
-- Store profile JSON separately from secrets.
-- Use keys like:
-  - service: `chemssh-launcher`
-  - username: `<profile-id>:password`
-  - username: `<profile-id>:key-passphrase`
-  - username: `<profile-id>:security-token`
-
-Fallback if keyring is unavailable:
-
-- Implement an encrypted vault file.
-- Use Argon2id for key derivation.
-- Use AES-GCM or XChaCha20-Poly1305.
-- Never store the vault password.
+- **Envelope encryption (`EnvelopeVaultStore`)**: all profile secrets (`<profile-id>:password`, `<profile-id>:key-passphrase`, `<profile-id>:security-token`) are encrypted with **AES-256-GCM** and written atomically to `<config_dir>/secrets.vault.json`, completely separate from `profiles.json`.
+- Only a single random 256-bit root key (`chemssh-launcher:vault-master-key`) is stored in the OS credential store (`keyring` v3) and is never overwritten once created.
+- On startup and on demand, legacy per-profile OS credential entries from earlier Go / 0.3.x versions are automatically migrated into `secrets.vault.json` and deleted from the OS credential store only after the vault file is safely persisted.
+- If `secrets.vault.json` already exists on disk while the OS master key is missing, the store refuses to overwrite it and returns an error.
+- Fallback encrypted vault (`VaultStore`, `vault.json`) with Argon2id + AES-256-GCM remains available for environments without an OS keyring; the master password is never stored.
 
 Editing rule:
 
@@ -285,50 +276,39 @@ Prompt defaults:
 
 ## Build Configuration
 
-Default release builds (three recommended variants):
+Rust + Tauri v2 builds (run from repository root):
 
 ```bash
-# Browser mode (opens in system browser)
-go run ./tools/build --windowsgui                 # Standard browser mode, no console
-
-# WebView2 mode (embedded browser window)
-go run ./tools/build --webview2 --windowsgui      # WebView2 mode, no console (best UX)
-go run ./tools/build --webview2                   # WebView2 mode with console (for debugging)
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend run build
+pnpm --dir frontend test
+cargo check --workspace
+cargo test --workspace
+pnpm --dir frontend exec tauri build
 ```
 
-The build tool enables size and startup speed optimizations by default. Use `--no-optimize` to disable for debugging.
-
-**Version comparison**:
-- **Browser mode**: Uses system browser, lighter weight, easier to debug network requests
-- **WebView2 mode**: Embedded window, better integration, smoother user experience
-- **`--windowsgui`**: Hides console window, cleaner for end users, harder to debug startup issues
+CI and release automation:
+- `.github/workflows/tauri-ci.yml`: runs Linux checks/tests and Windows tests + Tauri v2 bundle builds on `tauri` pushes/PRs.
+- `.github/workflows/tauri-release.yml`: builds Windows portable `.exe` and installers on `v*` tags (or manual dispatch), generates `launcher-latest.json` with SHA-256 checksums, and publishes a GitHub Release for the built-in self-updater.
 
 ## Code Organization
 
-Start with this structure:
+Cargo Workspace + Vue frontend layout (v0.4.0+):
 
 ```text
-cmd/chemssh-launcher/main.go
-internal/app/
-internal/config/
-internal/secret/
-internal/sshclient/
-internal/netcheck/
-internal/browser/
-internal/ui/
+Cargo.toml
+crates/core-config/       Profile, LocalProxy, X11Config, UISettings, paths, locked atomic FileStore
+crates/core-secret/       EnvelopeVaultStore, KeyringStore, VaultStore, MemoryStore
+crates/core-ssh/          russh auth, host keys, PTY shell, forward/reverse tunnels, X11, proxy bridge
+crates/core-transfer/     russh-sftp operations, resume/retry queue, cross-server copy, archives
+crates/core-session/      Port availability checks and HTTP health probes
+crates/core-installer/    Remote ChemSSH manifest, options, and POSIX install script (with optional flashtraj)
+crates/win-native/        Windows OLE async drag-out and system file icons
+src-tauri/                Tauri v2 desktop shell, IPC commands, ChemSSH proxy, portable self-updater
+frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js (pnpm)
 ```
 
-Keep package responsibilities clear:
-
-- `config`: profile structs, config paths, JSON load/save.
-- `secret`: keyring and fallback vault.
-- `sshclient`: auth, remote command, tunnel.
-- `netcheck`: local port checks and URL health checks.
-- `browser`: platform browser opening.
-- `app`: orchestration and session lifecycle.
-- `ui`: CLI prompts and command wiring.
-
-Local proxy pieces live with their package: `config/local_proxy.go` (model, defaults, env pairs), `sshclient/proxy_channel.go` (reverse channel per session or per terminal), `sshclient/proxy_bridge.go` (bridge file write/remove over SFTP), and the lifecycle glue in `app/session.go`, `gui/gui.go`, and `gui/terminal.go`.
+Legacy Go packages (`cmd/`, `internal/`, `tools/build/`) remain as v0.3.x reference.
 
 ## Testing Expectations
 

@@ -2,53 +2,31 @@
 
 English | [中文](README.zh-CN.md)
 
-ChemSSH Launcher is a desktop-friendly launcher and file-transfer companion for ChemSSH. It helps you start ChemSSH on a remote SSH server, expose it through a local tunnel, open it in a browser or WebView2 window, and manage related files through an SFTP page.
+> [!NOTE]
+> **Architecture Migration (v0.4.0+)**: Starting from **v0.4.0**, ChemSSH Launcher has migrated from Go to **Rust + Tauri v2** (Cargo Workspace backend + Vue 3 frontend with `pnpm`). Existing `profiles.json`, `known_hosts`, and `settings.json` remain compatible, and legacy per-profile OS credentials are automatically migrated into the new envelope-encrypted vault on first launch.
 
-At runtime the launcher is a single Go executable. It does not require Python, Electron, a system `ssh` command, or a local ChemSSH installation unless you are using a local debug profile.
+ChemSSH Launcher is a desktop launcher, SSH terminal, and SFTP companion for ChemSSH. It helps you install or start ChemSSH on a remote SSH server, expose it through a local tunnel, open it inside an integrated multi-tab desktop workspace, and manage files through SFTP.
+
+At runtime the launcher is a native Rust + Tauri v2 desktop application. It does not require Python, Electron, a system `ssh` command, or a local ChemSSH installation unless you are using a local debug profile.
 
 ## Install
 
-Use a built executable for your platform, or build it from source.
+Download a release binary from GitHub Releases (or CI artifacts), or build from source.
 
-Typical Windows executables are:
+Windows release artifacts include:
 
-- `chemssh-launcher.exe`: browser-based launcher.
-- `chemssh-launcher-webview2.exe`: optional Windows build that opens the launcher and ChemSSH in embedded WebView2 windows.
+- `chemssh-launcher-tauri.exe`: standalone portable executable (supports built-in one-click self-update).
+- NSIS / MSI installers (generated under `target/release/bundle/`).
 
-The WebView2 build requires the Microsoft Edge WebView2 Runtime on the machine that runs it. Windows 10/11 usually already includes it.
+On Windows, the Tauri v2 desktop window uses the Microsoft Edge WebView2 Runtime, which is preinstalled on Windows 10/11.
 
-[Building from Source (Developers)](#development-guide): see the development guide below for prerequisites, dependency installation, build commands, and troubleshooting.
+[Building from Source (Developers)](#development-guide): see the development guide below for Rust, Node.js/`pnpm`, and Tauri v2 build commands.
 
 ## Start
 
-Double-click the executable, or run:
+Double-click the executable (`chemssh-launcher-tauri.exe` on Windows), or run it from a terminal.
 
-```bash
-chemssh-launcher
-```
-
-This starts a local GUI server bound to `127.0.0.1` on a random free port and opens the launcher page. From there you can create profiles, store SSH secrets, test connections, start ChemSSH, stop forwarding or the remote service, open SFTP, inspect logs, export/import profiles, and manage local cache directories.
-
-For the WebView2 build:
-
-```bash
-chemssh-launcher-webview2.exe
-```
-
-Useful GUI flags:
-
-```bash
-chemssh-launcher --browser
-chemssh-launcher --webview
-chemssh-launcher --devtools
-chemssh-launcher --version
-```
-
-Environment overrides:
-
-- `CHEMSSH_LAUNCHER_WEBVIEW=1` or `0`: enable or disable embedded WebView mode when the build supports it.
-- `CHEMSSH_LAUNCHER_DEVTOOLS=1`: enable WebView2 DevTools for debugging.
-- `CHEMSSH_LAUNCHER_VAULT_PASSWORD=...`: forces the encrypted local vault, even when the OS credential store is available (secrets already saved in the keyring are not read in this mode).
+The desktop window opens directly into the tabbed `/shell` workspace with the Launcher page pinned as the first tab. From there you can create profiles, store encrypted SSH secrets, one-click install/update remote ChemSSH, test connections, start ChemSSH, stop forwarding or the remote service, open SSH terminals and SFTP, inspect logs, export/import profiles, check for launcher updates, and manage local cache directories.
 
 ## First Run
 
@@ -67,14 +45,11 @@ If the remote ChemSSH port is already serving a reusable ChemSSH instance, the l
 - Multi-line pre-start and start commands executed in one remote shell session.
 - SSH local port forwarding with local/remote port checks and suggested local fallback ports.
 - Optional reverse channel that lets the remote machine use a proxy running on your computer, including ChemSSH's own terminal tabs (see [Local Network Proxy](#local-network-proxy)).
-- Browser mode and optional Windows WebView2 mode.
-- Tabbed `/shell` workspace whose pinned first tab is the launcher page; `+` opens a blank tab with shortcuts to Launcher, Terminal, SFTP, and Backend.
-- Same-origin launcher proxy for embedded ChemSSH (`/<profile-name>/chemssh`; the bare `/chemssh` path works too), including WebView2-friendly file dragging.
-- Remote and local profile support.
-- Server-profile sidebar with drag-to-reorder and a right-click menu for duplicating, deleting, and opening a remote server in SFTP.
-- Profile-scoped logs plus launcher/backend logs, with keyword filtering, copy-all, and export.
-- OS credential-store secrets, encrypted vault fallback, and OpenSSH-compatible `known_hosts`.
-- Standalone SSH debug terminal at `/terminal` that works before ChemSSH is installed, with an Xshell-style server sidebar.
+- Native Tauri v2 desktop host with a tabbed `/shell` workspace whose pinned first tab is the launcher page; `+` opens a blank tab with shortcuts to Launcher, Terminal, SFTP, and Backend.
+- One-click remote ChemSSH install, update, and repair from GitHub Releases (with configurable pip mirror defaulting to Aliyun, GitHub acceleration prefixes, SHA-256 verification, and best-effort optional `flashtraj` installation).
+- Built-in portable self-updater on Windows with optional startup update checks, automatic GitHub direct-or-mirror probing, SHA-256 verification, and atomic executable swap.
+- Envelope-encrypted local secret vault (`secrets.vault.json`, AES-256-GCM) backed by a single root key in the OS credential store, with automatic migration and cleanup of legacy per-profile OS credentials, plus OpenSSH-compatible `known_hosts`.
+- Standalone SSH terminal at `/terminal` (reused automatically when opened from the Launcher) with an Xshell-style server sidebar and an embedded SFTP sidebar with resizable `Name` / `Size` / `Modified` columns.
 - Drag files or folders from the OS into the SSH terminal, or use the upload button in the bottom status bar, to upload them over SFTP with a progress ring.
 - Standalone SFTP page at `/sftp`.
 - Xftp-style two-pane file manager with local and remote tabs, including dragging a multi-selection of files and folders out to the OS.
@@ -177,7 +152,7 @@ The launcher also installs temporary `sz`/`rz` shims into the remote shell's `PA
 
 ### X11 forwarding to a local X server
 
-Remote profiles can enable **X11 forwarding** for newly opened launcher SSH terminals. The Go SSH backend requests forwarding before starting the shell, validates incoming X11 authentication, and carries graphical traffic to the local X server. The remote SSH server sets `DISPLAY`; do not hardcode it in pre-start commands. Graphical windows open in VcXsrv or another local X server rather than inside the terminal canvas.
+Remote profiles can enable **X11 forwarding** for newly opened launcher SSH terminals. The Rust SSH backend (`russh`) requests forwarding before starting the shell, validates incoming X11 authentication, and carries graphical traffic to the local X server. The remote SSH server sets `DISPLAY`; do not hardcode it in pre-start commands. Graphical windows open in VcXsrv or another local X server rather than inside the terminal canvas.
 
 Start VcXsrv or another local X server yourself before opening the launcher SSH terminal. The launcher only forwards to an already running X server; it does not start or manage one. Enable **X11 forwarding** and set the local TCP display to match your server (default `127.0.0.1:0`). The server must accept TCP connections from the launcher on that display.
 
@@ -336,20 +311,14 @@ Non-secret profile data is saved as JSON:
 - macOS: `~/Library/Application Support/ChemSSHLauncher/profiles.json`
 - Linux: `~/.config/chemssh-launcher/profiles.json`
 
-Passwords, private-key passphrases, and security tokens are not written to `profiles.json`. By default they are stored in the OS credential store:
+Passwords, private-key passphrases, and security tokens are never written to `profiles.json`. Starting from v0.4.0, they are stored using **envelope encryption**:
 
-- service: `chemssh-launcher`
-- username: `<profile-id>:password`
-- username: `<profile-id>:key-passphrase`
-- username: `<profile-id>:security-token`
-
-If the OS keyring is unavailable, set `CHEMSSH_LAUNCHER_VAULT_PASSWORD` to use the encrypted local vault instead (setting the variable always selects the vault, there is no automatic fallback, and secrets already saved in the keyring are not migrated):
-
-- Windows: `%AppData%\ChemSSHLauncher\vault.json`
-- macOS: `~/Library/Application Support/ChemSSHLauncher/vault.json`
-- Linux: `~/.config/chemssh-launcher/vault.json`
-
-The vault password is never stored by the app.
+- All secrets are encrypted with **AES-256-GCM** and written atomically to a dedicated local vault file:
+  - Windows: `%AppData%\ChemSSHLauncher\secrets.vault.json`
+  - macOS: `~/Library/Application Support/ChemSSHLauncher/secrets.vault.json`
+  - Linux: `~/.config/chemssh-launcher/secrets.vault.json`
+- Only a single random 256-bit root key (`chemssh-launcher:vault-master-key`) is stored in the OS credential store and is never overwritten once created.
+- On startup (and on demand), legacy per-profile credentials from earlier Go/0.3.x versions (`chemssh-launcher:<profile-id>:<key>`) are automatically migrated into `secrets.vault.json` and deleted from the OS credential store once safely persisted.
 
 SSH host keys are stored in an OpenSSH-compatible file:
 
@@ -357,7 +326,7 @@ SSH host keys are stored in an OpenSSH-compatible file:
 - macOS: `~/Library/Application Support/ChemSSHLauncher/known_hosts`
 - Linux: `~/.config/chemssh-launcher/known_hosts`
 
-The config directory also holds `client_identity.json`: the launcher's stable client id, sent as the `X-ChemSSH-Client-Id` header when proxying ChemSSH (the terminal WebSocket uses the `client_id` query parameter) so ChemSSH can isolate per-client session caches. `settings.json` stores UI preferences such as the interface language (`system`, `zh`, or `en`).
+The config directory also holds `client_identity.json` (the launcher's stable client id sent as `X-ChemSSH-Client-Id` when proxying ChemSSH) and `settings.json` (UI preferences such as interface language, terminal font size/scrollback, and `auto_check_updates`).
 
 WebView2 data and temporary SFTP-open cache paths are shown in the Backend page. On Windows, cache cleanup can be delayed by file locks; the launcher records a pending cleanup marker and retries on the next start.
 
@@ -378,30 +347,25 @@ The launcher's local GUI API additionally protects write operations (non-GET req
 <details>
 <summary>Architecture (Developers)</summary>
 
-The project combines a Go backend, embedded Vue frontend, SSH/SFTP clients, and optional WebView2 host:
+Starting from v0.4.0, the project uses a **Rust Cargo Workspace + Tauri v2** desktop host paired with the Vue 3 frontend:
 
 ```text
-chemssh-launcher executable
-  Go GUI server on 127.0.0.1:<random>
-    Vue app: /, /shell, /terminal, /sftp, /launcher-logs
-    Profile/session APIs: /api/profiles, /api/profiles/reorder, /api/profiles/duplicate, /api/session/*, /api/session/shell/*
-    UI settings API: /api/ui-settings
-    SFTP/local file APIs: /api/sftp/*, /api/local/*
-    ChemSSH proxy: /<profile-name>/chemssh (bare /chemssh also accepted)
-    ChemSSH bridge: /api/chemssh-bridge/*
-  SSH client
-    remote command startup
-    interactive PTY shell
-    local port forwarding
-    host-key verification
-  SFTP client manager
-    reusable SFTP tabs
-    dedicated bridge SFTP session
-    open-cache sync watcher
-  Browser or WebView2 host
+chemssh-launcher-tauri executable (Tauri v2 + Rust)
+  Vue 3 frontend (built into frontend/dist via pnpm + Vite)
+    Views: / (Launcher), /shell, /terminal, /sftp, /launcher-logs (Backend)
+    IPC bridge: frontend/src/tauriBridge.ts -> Tauri invoke() & Channel streams
+  Rust core crates (Cargo Workspace)
+    core-config:    Profiles, defaults, paths, UI settings, atomic FileStore
+    core-secret:    EnvelopeVaultStore (AES-256-GCM) + OS keyring master key + legacy migration
+    core-ssh:       russh async SSH, host keys, PTY, forward/reverse tunnels, X11, proxy bridge
+    core-transfer:  russh-sftp file ops, resume/retry queue, cross-server copy, archives
+    core-session:   Port conflict checks, HTTP health checks, session state
+    core-installer: Remote one-click ChemSSH install/update/repair (with optional flashtraj)
+    win-native:     Windows OLE async drag-out and native file icons
+  Tauri v2 shell (src-tauri/)
+    Commands for profiles, sessions, terminal, SFTP, installer, and self-updater
+    Local loopback HTTP proxy for embedded ChemSSH pages (/<profile-name>/chemssh)
 ```
-
-The frontend is built with Vue 3, TypeScript, Vite, and Element Plus. The production build is generated into `internal/gui/static/vue/` and embedded into the Go executable.
 
 </details>
 
@@ -409,24 +373,19 @@ The frontend is built with Vue 3, TypeScript, Vite, and Element Plus. The produc
 <summary>Directory Structure (Developers)</summary>
 
 ```text
-cmd/chemssh-launcher/      CLI entrypoint and Windows resource object
-frontend/                 Vue 3 frontend, Vite config, package metadata
-frontend/src/views/       Launcher, SFTP, shell, terminal, and backend views
-internal/app/             Higher-level app/session helpers
-internal/browser/         Browser and OS file-opening helpers
-internal/chemssh/         ChemSSH identity discovery
-internal/config/          Profiles, defaults, paths, known app dirs
-internal/fileicon/        System/fallback file icon service
-internal/gui/             Local GUI HTTP server, APIs, proxy, bridge, SFTP/local file handlers
-internal/netcheck/        Port and health-check helpers
-internal/secret/          OS keyring, encrypted vault, memory test store
-internal/sftpclient/      SFTP session manager and file operations
-internal/sshclient/       SSH auth, host keys, tunnels, remote commands
-internal/version/         Version source and tests
-internal/webview/         Optional WebView2 integration
-tools/build/              Build orchestration for frontend, resources, and Go binary
-winres/                   Windows icon and version resource metadata
-idea/                     Local development notes (gitignored, not shipped with the repository)
+Cargo.toml                Rust workspace manifest
+crates/core-config/       Profiles, defaults, paths, UI settings, FileStore
+crates/core-secret/       EnvelopeVaultStore, OS KeyringStore, VaultStore, MemoryStore
+crates/core-ssh/          russh client, host keys, PTY shell, tunnels, X11, proxy bridge
+crates/core-transfer/     SFTP operations, transfer queue, archives, open-cache sync
+crates/core-session/      Port availability checks and health probes
+crates/core-installer/    Remote ChemSSH manifest, options, and POSIX install script
+crates/win-native/        Windows OLE drag-out and native file icon helpers
+src-tauri/                Tauri v2 desktop shell, IPC commands, ChemSSH proxy, self-updater
+frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js (pnpm)
+docs/                     Design and migration specifications (e.g. tauri-0.4.0-spec.md)
+.github/workflows/        CI (tauri-ci.yml) and GitHub Release (tauri-release.yml)
+cmd/, internal/           Legacy Go (v0.3.x) implementation retained as behavioral reference
 ```
 
 </details>
@@ -437,158 +396,56 @@ idea/                     Local development notes (gitignored, not shipped with 
 
 ### Prerequisites
 
-- Install Go 1.23 or newer, plus Node.js (22 or newer recommended) and its bundled npm. Add them to `PATH` and reopen your terminal after installation.
-- Obtain the complete repository and run the commands below from the repository root, which contains `go.mod`, `frontend/`, and `tools/`.
-- Initial dependency installation requires access to a Go module proxy and an npm registry. Node.js/npm are build-time dependencies; the resulting executable does not need them at runtime.
-- WebView2 is a Windows-only variant and requires the Microsoft Edge WebView2 Runtime on the machine running it. Browser mode does not need that runtime.
+- **Rust** stable toolchain (`rustup` / `cargo`), **Node.js** 22+, and **pnpm** (11.x).
+- On Windows: Microsoft Visual Studio C++ Build Tools and Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11).
+- On Linux: Tauri v2 system dependencies (`build-essential`, `pkg-config`, `libssl-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libxdo-dev`).
 
-### Windows / PowerShell: first complete build
+### Build & Test Commands
 
-Run all commands below from the **repository root**. Using `npm.cmd` avoids PowerShell execution-policy errors involving `npm.ps1`.
-
-```powershell
-# 1. Check the tools
-go version
-node --version
-npm.cmd --version
-
-# 2. Install locked frontend dependencies, including development dependencies
-npm.cmd --prefix frontend ci --include=dev
-
-# 3. Download Go dependencies
-go mod download
-
-# 4. Optional: preinstall the Windows icon/version resource generator
-go install github.com/tc-hib/go-winres@v0.3.3
-
-# 5. Build WebView2 mode without a console
-go run ./tools/build --webview2 --windowsgui
-
-# 6. Start the generated executable
-.\chemssh-launcher-webview2.exe
-```
-
-Continue only after each step succeeds, especially dependency installation. `npm ci` installs the versions in `frontend/package-lock.json` and recreates `frontend/node_modules/`. Run it after obtaining the source, when the lockfile changes, or when dependencies are missing. `vue-tsc`, TypeScript, and Vite are development dependencies required for the build: do not use `--omit=dev`. `--include=dev` also prevents settings such as `NODE_ENV=production` from excluding them. No global installation of `vue-tsc` is needed.
-
-The build tool **does not install frontend dependencies automatically**. It reads `internal/version/VERSION`, syncs `winres/winres.json`, runs frontend type checking and compilation, generates Windows resources when needed on Windows, and then compiles the Go application. Frontend assets are generated in `internal/gui/static/vue/` and embedded in the executable.
-
-Preinstalling `go-winres` is optional and does not replace npm dependency installation. If it is not on `PATH`, the build tool falls back to `go run github.com/tc-hib/go-winres@v0.3.3`, downloading it when necessary. To prepare the resource generator in advance, check `go env GOBIN`; if unset, check the `bin` directory under `go env GOPATH`, and add the actual installation directory to `PATH`. This does not make a first build fully offline: the other Go/npm dependencies must also be available beforehand.
-
-### Build variants and output paths
-
-After installing dependencies, choose one command from the repository root:
-
-```powershell
-# Browser mode with a console for debugging
-go run ./tools/build
-
-# Browser mode without a console
-go run ./tools/build --windowsgui
-
-# WebView2 with a console for debugging startup issues
-go run ./tools/build --webview2
-
-# WebView2 without a console, recommended for daily use
-go run ./tools/build --webview2 --windowsgui
-```
-
-On Windows, output defaults to the repository root: `chemssh-launcher.exe` for browser mode and `chemssh-launcher-webview2.exe` for WebView2. Building does not launch the executable. Use `-o` to choose another output path:
-
-```powershell
-go run ./tools/build --webview2 --windowsgui -o chemssh-launcher-custom.exe
-```
-
-The build tool enables optimizations by default (`-trimpath -ldflags="-s -w"`). For debugging, add `--no-optimize` and omit `--windowsgui` to retain console logs. After frontend source edits, rerun the build command; reinstall dependencies only when they change or are missing.
-
-### macOS / Linux: browser mode
-
-Run from the repository root; omit the Windows-only `--webview2` and `--windowsgui` flags:
+Run all commands from the **repository root**:
 
 ```bash
-npm --prefix frontend ci --include=dev
-go mod download
-go run ./tools/build
-./chemssh-launcher
+# 1. Install locked frontend dependencies
+pnpm --dir frontend install --frozen-lockfile
+
+# 2. Frontend type-check, production build, and unit tests
+pnpm --dir frontend run build
+pnpm --dir frontend test
+
+# 3. Rust workspace check and unit tests
+cargo check --workspace
+cargo test --workspace
+
+# 4. Build Tauri v2 desktop bundle (outputs portable exe + installers under target/release/)
+pnpm --dir frontend exec tauri build
 ```
 
-### Troubleshooting
+For local UI development with hot reload:
 
-- **`'vue-tsc' is not recognized as an internal or external command` / `vue-tsc: not found`**: frontend dependencies are usually missing, or development dependencies were omitted. `go-winres` only handles Windows resources and cannot fix this error. From the repository root, run the following commands, continuing to the build only after installation succeeds:
-
-  ```powershell
-  npm.cmd --prefix frontend ci --include=dev
-  go run ./tools/build --webview2 --windowsgui
-  ```
-
-- **`go`, `node`, or `npm.cmd` not found**: check installation and `PATH`, reopen the terminal, and rerun the version checks. If PowerShell blocks `npm.ps1`, use `npm.cmd` as shown above; changing the system execution policy is unnecessary.
-- **`npm ci` reports that the lockfile does not match `package.json`**: first ensure both files come from the same source checkout. If you deliberately changed dependencies, run `npm.cmd --prefix frontend install --include=dev` and commit the updated lockfile with the manifest. Normal source builds should retain the lockfile and use `npm ci`.
-- **Dependency downloads time out or fail**: fix access to the Go module proxy, npm registry, or local network, then complete installation before building. Do not delete the lockfile or globally install `vue-tsc` to bypass a failed installation.
-
-### Development and checks
-
-Run these commands from the repository root as well:
-
-```powershell
-# Frontend type check and build only (use npm on macOS/Linux)
-npm.cmd --prefix frontend run build
-
-# Go tests
-go test ./...
-
-# Windows WebView2-specific tests
-go test -tags webview2 ./internal/webview
-
-# Start the Vite development server
-npm.cmd --prefix frontend run dev
+```bash
+pnpm --dir frontend exec tauri dev
 ```
-
-The Vite development server does not update assets embedded in the Go executable. Before testing the packaged application, rerun `go run ./tools/build` or the corresponding WebView2 build command.
 
 <details>
-<summary>CLI Commands (Developers)</summary>
+<summary>Version & Release Management (Developers)</summary>
 
-The GUI is the primary interface. CLI commands remain useful for debugging and automation:
+When bumping the version for a release, update:
 
-```bash
-chemssh-launcher profile list
-chemssh-launcher profile add
-chemssh-launcher profile edit <name-or-id>
-chemssh-launcher profile delete <name-or-id>
-chemssh-launcher profile test <name-or-id>
-chemssh-launcher start <name-or-id>
-```
+- `Cargo.toml` (`[workspace.package].version`)
+- `src-tauri/tauri.conf.json` (`version`)
 
-</details>
-
-<details>
-<summary>Version Management (Developers)</summary>
-
-Only edit this file when bumping the app version:
-
-```text
-internal/version/VERSION
-```
-
-`go run ./tools/build` syncs that version into Windows resource metadata. The version is shown in the Backend page and through:
-
-```bash
-chemssh-launcher --version
-```
-
-Before releasing, make sure `internal/version/VERSION` is updated and matches the git tag and commit message (the build tool only syncs `winres/winres.json`, it never edits VERSION).
+Pushing a `v*` tag (or manually triggering `.github/workflows/tauri-release.yml`) builds the Windows portable `.exe` and installers, generates `launcher-latest.json` with SHA-256 checksums, and publishes them to GitHub Releases for the built-in self-updater.
 
 </details>
 
 <details>
 <summary>Known Limits And Notes</summary>
 
-- Runtime is a single executable, but source builds require Node/npm because the frontend is now a Vue/Vite app.
+- Runtime is a native Tauri v2 executable; Node.js/`pnpm` and Rust are build-time dependencies only.
 - SFTP works only for remote profiles. Local profiles are for local ChemSSH debugging and do not provide SSH/SFTP.
+- Built-in in-place self-update targets the Windows portable executable (`chemssh-launcher-tauri.exe`).
 - Bridge file opening requires an active proxied ChemSSH session and a readable ChemSSH identity with `workspace_root`.
-- The launcher only controls ChemSSH processes it starts or can identify by ChemSSH identity. If PID discovery fails, stopping the service may leave a remote ChemSSH process running.
-- Remote and local recursive deletion is supported by the backend, so delete confirmations should be read carefully.
-- Temporary SFTP-open cache cleanup can be blocked by Windows file locks; this is an environment cleanup issue, not necessarily a test or code failure.
-- The launcher tracks browser page heartbeats: once the launcher page is closed (about 75 seconds without a heartbeat plus a 10 second grace period), it stops session resources, closes tunnels/SFTP/bridge, and exits.
-- `go.sum` is intentionally committed. It locks Go module checksums for reproducible and tamper-resistant builds.
+- Temporary SFTP-open cache cleanup can be blocked by Windows file locks; the launcher retries on the next start.
+- `Cargo.lock` and `frontend/pnpm-lock.yaml` are committed for reproducible builds.
 
 </details>

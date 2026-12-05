@@ -281,6 +281,18 @@ case "$CS_ACTION" in
       say "optional flashtraj skipped (unsupported or unavailable on this system)"
     fi
     ;;
+  update_fast)
+    if ! "$VPY" -c 'import flashtraj' >/dev/null 2>&1; then
+      set -- install
+      if [ -n "$CS_PIP_INDEX" ]; then set -- "$@" -i "$CS_PIP_INDEX"; fi
+      say "trying optional flashtraj package"
+      if (cd "$APP" && "$VPY" -m pip "$@" --only-binary flashtraj "flashtraj>=0.1.0"); then
+        say "optional flashtraj installed"
+      else
+        say "optional flashtraj skipped (unsupported or unavailable on this system)"
+      fi
+    fi
+    ;;
 esac
 
 VER=$(cd "$APP" && "$VPY" -c 'import backend.app as a; print(a.__version__)')
