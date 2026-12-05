@@ -160,7 +160,8 @@
         <div
           v-if="sftpPanelOpen"
           class="terminal-sftp-body"
-          :class="{ 'is-drop-active': sftpDropActive }"
+          :class="{ 'is-drop-active': sftpDropActive, 'is-resizing-cols': Boolean(sftpColResizing) }"
+          :style="sftpBodyStyle"
           @dragenter="handleSftpDragEnter"
           @dragover="handleSftpDragOver"
           @dragleave="handleSftpDragLeave"
@@ -189,34 +190,58 @@
                 @keydown.enter.prevent.stop="goSftpPath"
               />
             </div>
-            <div class="terminal-sftp-columns" role="row">
-              <button
-                type="button"
-                class="terminal-sftp-col is-name"
-                :class="{ 'is-active': sftpSortBy === 'name' }"
-                @click="toggleSftpSort('name')"
-              >
-                <span>{{ t('sftp.name') }}</span>
-                <span v-if="sftpSortBy === 'name'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
-              </button>
-              <button
-                type="button"
-                class="terminal-sftp-col is-size"
-                :class="{ 'is-active': sftpSortBy === 'size' }"
-                @click="toggleSftpSort('size')"
-              >
-                <span>{{ t('sftp.size') }}</span>
-                <span v-if="sftpSortBy === 'size'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
-              </button>
-              <button
-                type="button"
-                class="terminal-sftp-col is-time"
-                :class="{ 'is-active': sftpSortBy === 'mod_time' }"
-                @click="toggleSftpSort('mod_time')"
-              >
-                <span>{{ t('sftp.modified') }}</span>
-                <span v-if="sftpSortBy === 'mod_time'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
-              </button>
+            <div ref="sftpColumnsRef" class="terminal-sftp-columns" role="row">
+              <div class="terminal-sftp-col-cell is-name">
+                <button
+                  type="button"
+                  class="terminal-sftp-col is-name"
+                  :class="{ 'is-active': sftpSortBy === 'name' }"
+                  @click="toggleSftpSort('name')"
+                >
+                  <span>{{ t('sftp.name') }}</span>
+                  <span v-if="sftpSortBy === 'name'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
+                </button>
+                <span
+                  class="terminal-sftp-col-resizer"
+                  :class="{ 'is-active': sftpColResizing === 'name-size' }"
+                  role="separator"
+                  aria-orientation="vertical"
+                  @mousedown.stop.prevent="startSftpColResize('name-size', $event)"
+                  @click.stop.prevent
+                  @dblclick.stop.prevent="resetSftpColWidths"
+                />
+              </div>
+              <div class="terminal-sftp-col-cell is-size">
+                <button
+                  type="button"
+                  class="terminal-sftp-col is-size"
+                  :class="{ 'is-active': sftpSortBy === 'size' }"
+                  @click="toggleSftpSort('size')"
+                >
+                  <span>{{ t('sftp.size') }}</span>
+                  <span v-if="sftpSortBy === 'size'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
+                </button>
+                <span
+                  class="terminal-sftp-col-resizer"
+                  :class="{ 'is-active': sftpColResizing === 'size-time' }"
+                  role="separator"
+                  aria-orientation="vertical"
+                  @mousedown.stop.prevent="startSftpColResize('size-time', $event)"
+                  @click.stop.prevent
+                  @dblclick.stop.prevent="resetSftpColWidths"
+                />
+              </div>
+              <div class="terminal-sftp-col-cell is-time">
+                <button
+                  type="button"
+                  class="terminal-sftp-col is-time"
+                  :class="{ 'is-active': sftpSortBy === 'mod_time' }"
+                  @click="toggleSftpSort('mod_time')"
+                >
+                  <span>{{ t('sftp.modified') }}</span>
+                  <span v-if="sftpSortBy === 'mod_time'" class="terminal-sftp-sort-arrow">{{ sftpSortDir === 'asc' ? '▲' : '▼' }}</span>
+                </button>
+              </div>
             </div>
             <div v-if="sftpPanelError" class="terminal-sftp-hint is-error">
               {{ t('terminal.sftpLoadFailed', { error: sftpPanelError }) }}
@@ -861,6 +886,122 @@ const serverSectionStyle = computed(() => {
   if (serverSectionCollapsed.value || !sftpPanelOpen.value) return undefined
   return { flex: `0 0 ${serverSectionHeight.value}px` }
 })
+
+const SFTP_COLS_KEY = 'chemssh-launcher:terminal-sftp-cols'
+const SFTP_DEFAULT_SIZE_COL = 56
+const SFTP_DEFAULT_TIME_COL = 84
+const SFTP_MIN_NAME_COL = 56
+const SFTP_MIN_SIZE_COL = 28
+const SFTP_MAX_SIZE_COL = 140
+const SFTP_MIN_TIME_COL = 36
+const SFTP_MAX_TIME_COL = 160
+
+const sftpColumnsRef = ref<HTMLElement | null>(null)
+const sftpSizeColWidth = ref(SFTP_DEFAULT_SIZE_COL)
+const sftpTimeColWidth = ref(SFTP_DEFAULT_TIME_COL)
+const sftpColResizing = ref<'name-size' | 'size-time' | null>(null)
+let sftpColResizeCleanup: (() => void) | null = null
+
+;(function loadSavedSftpColWidths() {
+  try {
+    const raw = localStorage.getItem(SFTP_COLS_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as { size?: number; time?: number }
+    if (typeof parsed.size === 'number' && Number.isFinite(parsed.size)) {
+      sftpSizeColWidth.value = Math.min(SFTP_MAX_SIZE_COL, Math.max(SFTP_MIN_SIZE_COL, Math.round(parsed.size)))
+    }
+    if (typeof parsed.time === 'number' && Number.isFinite(parsed.time)) {
+      sftpTimeColWidth.value = Math.min(SFTP_MAX_TIME_COL, Math.max(SFTP_MIN_TIME_COL, Math.round(parsed.time)))
+    }
+  } catch {
+    // ignore invalid stored column widths
+  }
+})()
+
+const sftpBodyStyle = computed(() => ({
+  '--terminal-sftp-size-col': `${sftpSizeColWidth.value}px`,
+  '--terminal-sftp-time-col': `${sftpTimeColWidth.value}px`,
+}))
+
+function persistSftpColWidths() {
+  try {
+    localStorage.setItem(SFTP_COLS_KEY, JSON.stringify({
+      size: sftpSizeColWidth.value,
+      time: sftpTimeColWidth.value,
+    }))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function resetSftpColWidths() {
+  sftpSizeColWidth.value = SFTP_DEFAULT_SIZE_COL
+  sftpTimeColWidth.value = SFTP_DEFAULT_TIME_COL
+  persistSftpColWidths()
+}
+
+function stopSftpColResize() {
+  if (sftpColResizeCleanup) {
+    sftpColResizeCleanup()
+    sftpColResizeCleanup = null
+  }
+  sftpColResizing.value = null
+}
+
+function startSftpColResize(handle: 'name-size' | 'size-time', event: MouseEvent) {
+  stopSftpColResize()
+  const startX = event.clientX
+  const startSize = sftpSizeColWidth.value
+  const startTime = sftpTimeColWidth.value
+  const totalWidth = sftpColumnsRef.value?.clientWidth || 260
+  // Reserve padding (14px) + 2 column gaps (12px) + minimum name column width.
+  const maxRightCols = Math.max(SFTP_MIN_SIZE_COL + SFTP_MIN_TIME_COL, totalWidth - 26 - SFTP_MIN_NAME_COL)
+
+  sftpColResizing.value = handle
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMove = (moveEvent: MouseEvent) => {
+    const dx = moveEvent.clientX - startX
+    if (handle === 'name-size') {
+      // Dragging right widens the name column by shrinking size first, then time.
+      if (dx >= 0) {
+        const nextSize = Math.max(SFTP_MIN_SIZE_COL, Math.round(startSize - dx))
+        const overflow = Math.max(0, Math.round(dx - (startSize - nextSize)))
+        const nextTime = Math.max(SFTP_MIN_TIME_COL, startTime - overflow)
+        sftpSizeColWidth.value = nextSize
+        sftpTimeColWidth.value = nextTime
+      } else {
+        const maxSize = Math.min(SFTP_MAX_SIZE_COL, Math.max(SFTP_MIN_SIZE_COL, maxRightCols - startTime))
+        sftpSizeColWidth.value = Math.min(maxSize, Math.max(SFTP_MIN_SIZE_COL, Math.round(startSize - dx)))
+        sftpTimeColWidth.value = startTime
+      }
+    } else {
+      // Dragging between size and time redistributes width between those two columns.
+      const combined = startSize + startTime
+      const minSize = Math.max(SFTP_MIN_SIZE_COL, combined - SFTP_MAX_TIME_COL)
+      const maxSize = Math.min(SFTP_MAX_SIZE_COL, combined - SFTP_MIN_TIME_COL)
+      const nextSize = Math.min(maxSize, Math.max(minSize, Math.round(startSize + dx)))
+      const nextTime = Math.min(SFTP_MAX_TIME_COL, Math.max(SFTP_MIN_TIME_COL, combined - nextSize))
+      sftpSizeColWidth.value = nextSize
+      sftpTimeColWidth.value = nextTime
+    }
+  }
+
+  const onUp = () => {
+    stopSftpColResize()
+    persistSftpColWidths()
+  }
+
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  sftpColResizeCleanup = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }
+}
 
 type SftpSortField = 'name' | 'size' | 'mod_time'
 const sftpSortBy = ref<SftpSortField>('name')
@@ -4012,6 +4153,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('message', handleHostMessage)
   unsubscribeProfileEvents?.()
   unsubscribeProfileEvents = null
+  stopSftpColResize()
   clearSidebarPressTracking()
   unsubscribeSftpNativeDragJobs?.()
   unsubscribeSftpNativeDragJobs = undefined

@@ -8,6 +8,7 @@ pub mod sftp;
 pub mod sftp_sync;
 pub mod terminal;
 pub mod transfer;
+pub mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

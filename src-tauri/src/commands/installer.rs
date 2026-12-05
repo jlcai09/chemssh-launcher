@@ -821,17 +821,29 @@ pub fn installer_apply_profile(
     state.profiles.save(profile).map_err(|e| e.to_string())
 }
 
+fn is_cd_command_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "cd" || trimmed.starts_with("cd ") || trimmed.starts_with("cd\t")
+}
+
 fn profile_commands(existing_pre_start: &str, dir_expr: &str) -> (String, String) {
     let cd_line = format!("cd \"{dir_expr}/app\"");
-    let mut pre_start = existing_pre_start
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
-    if !pre_start.lines().any(|l| l.trim() == cd_line) {
-        if !pre_start.is_empty() {
-            pre_start.push('\n');
-        }
-        pre_start.push_str(&cd_line);
+    // Drop previous `cd ...` lines so an obsolete directory (e.g. an older ChemSSH
+    // install path) does not abort startup under `set -e` before reaching the new dir,
+    // while keeping non-`cd` setup lines such as `module load` or `export`.
+    let mut lines: Vec<&str> = existing_pre_start
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !is_cd_command_line(l))
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
     }
+    let mut pre_start = lines.join("\n");
+    if !pre_start.is_empty() {
+        pre_start.push('\n');
+    }
+    pre_start.push_str(&cd_line);
     let start = format!(
         "source \"{dir_expr}/.venv/bin/activate\"\nunset PS1\nexport CONDA_CHANGEPS1=false\nexport VIRTUAL_ENV_DISABLE_PROMPT=1\nchemssh --config \"{dir_expr}/config.yaml\""
     );
@@ -877,13 +889,21 @@ mod tests {
     }
 
     #[test]
-    fn profile_commands_use_installed_layout_and_keep_existing_pre_start() {
+    fn profile_commands_use_installed_layout_and_replace_old_cd_lines() {
         let (pre, start) = profile_commands("module load python\n", "$HOME/.chemssh");
         assert_eq!(pre, "module load python\ncd \"$HOME/.chemssh/app\"");
         assert!(start.starts_with("source \"$HOME/.chemssh/.venv/bin/activate\"\n"));
         assert!(start.ends_with("chemssh --config \"$HOME/.chemssh/config.yaml\""));
         let (pre_again, _) = profile_commands(&pre, "$HOME/.chemssh");
         assert_eq!(pre_again, pre);
+        let (replaced, _) = profile_commands(
+            "module load python\ncd /home/user/apps/chemssh-old\n",
+            "$HOME/.chemssh",
+        );
+        assert_eq!(replaced, "module load python\ncd \"$HOME/.chemssh/app\"");
+        let (only_old_cd, _) =
+            profile_commands("cd /home/user/apps/chemssh-old", "$HOME/.chemssh");
+        assert_eq!(only_old_cd, "cd \"$HOME/.chemssh/app\"");
         let (empty, _) = profile_commands("", "$HOME/x");
         assert_eq!(empty, "cd \"$HOME/x/app\"");
     }

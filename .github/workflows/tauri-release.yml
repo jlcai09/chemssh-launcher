@@ -1,0 +1,103 @@
+name: Tauri v2 Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.4.1)'
+        required: true
+        type: string
+      notes:
+        description: 'Optional release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Frontend build & tests
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+          pnpm --dir frontend test
+
+      - name: Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Tauri v2 Windows bundle
+        run: .\frontend\node_modules\.bin\tauri.cmd build
+
+      - name: Generate launcher-latest.json
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { "${{ github.ref_name }}" }
+          $version = $tag.TrimStart('v', 'V')
+          $exePath = "target\release\chemssh-launcher-tauri.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected executable not found: $exePath"
+          }
+          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $exePath).Length
+          $repo = "${{ github.repository }}"
+          $manifest = [ordered]@{
+            version = $version
+            tag = $tag
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes = $env:INPUT_NOTES
+            windows_x64 = [ordered]@{
+              filename = "chemssh-launcher-tauri.exe"
+              url = "https://github.com/$repo/releases/download/$tag/chemssh-launcher-tauri.exe"
+              sha256 = $hash
+              size = $size
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "launcher-latest.json" -Encoding UTF8
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $files = @(
+            "target\release\chemssh-launcher-tauri.exe",
+            "launcher-latest.json"
+          )
+          $files += (Get-ChildItem -Path "target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $files += (Get-ChildItem -Path "target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $exists = $true
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "ChemSSH Launcher $tag" --generate-notes
+          }

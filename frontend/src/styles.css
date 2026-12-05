@@ -3318,7 +3318,20 @@ body,
   border-bottom: 1px solid var(--panel-border);
 }
 
+.terminal-sftp-col-cell {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.terminal-sftp-col-cell.is-size,
+.terminal-sftp-col-cell.is-time {
+  justify-content: flex-end;
+}
+
 .terminal-sftp-col {
+  width: 100%;
   min-width: 0;
   display: inline-flex;
   align-items: center;
@@ -3331,6 +3344,33 @@ body,
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+}
+
+.terminal-sftp-col-resizer {
+  position: absolute;
+  top: -2px;
+  bottom: -3px;
+  right: -6px;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.terminal-sftp-col-resizer::after {
+  content: '';
+  width: 1px;
+  height: 100%;
+  background: transparent;
+  transition: background-color 0.12s ease;
+}
+
+.terminal-sftp-col-resizer:hover::after,
+.terminal-sftp-col-resizer.is-active::after {
+  background: var(--accent, #0e7490);
 }
 
 .terminal-sftp-col:focus:not(:focus-visible) {
@@ -3428,6 +3468,70 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.shell-update-pill {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid rgba(31, 111, 224, 0.35);
+  border-radius: 999px;
+  background: rgba(31, 111, 224, 0.12);
+  color: #1f6fe0;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.shell-update-pill:hover {
+  background: rgba(31, 111, 224, 0.2);
+  border-color: rgba(31, 111, 224, 0.55);
+}
+
+.shell-update-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.shell-update-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell-update-source {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.shell-update-notes {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  max-height: 180px;
+  overflow: auto;
+}
+
+.shell-update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell-update-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.shell-update-status.is-error {
+  color: #dc2626;
 }
 
 .hidden-file-input {

@@ -17,6 +17,15 @@
         <el-tooltip :content="t('shell.downloads')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Download" circle @click="openDownloadsPanel" />
         </el-tooltip>
+        <button
+          v-if="updateInfo?.update_available"
+          type="button"
+          class="shell-update-pill"
+          :title="t('updater.title')"
+          @click="updateDialogVisible = true"
+        >
+          <span>↑ {{ t('updater.pill', { version: updateInfo.latest_version }) }}</span>
+        </button>
       </div>
       <div class="browser-tabs">
         <button
@@ -56,13 +65,59 @@
         <iframe v-else :ref="el => setTabFrame(tab.id, el)" :src="tab.url" :title="tabLabel(tab)" @load="syncLoadedURL(tab.id)" />
       </section>
     </main>
+
+    <el-dialog
+      v-model="updateDialogVisible"
+      :title="t('updater.title')"
+      width="440px"
+      :close-on-click-modal="!updateBusy"
+      :close-on-press-escape="!updateBusy"
+      :show-close="!updateBusy"
+      align-center
+    >
+      <div v-if="updateInfo" class="shell-update-body">
+        <div class="shell-update-meta">
+          <strong>{{ t('updater.versionChange', { current: updateInfo.current_version, latest: updateInfo.latest_version }) }}</strong>
+          <span class="shell-update-source">
+            {{ updateInfo.source === 'official' ? t('updater.sourceOfficial') : t('updater.sourceMirror', { source: updateInfo.source }) }}
+          </span>
+        </div>
+        <p class="shell-update-notes">{{ updateInfo.notes || t('updater.noNotes') }}</p>
+        <div v-if="updateBusy || updateProgress.phase === 'error'" class="shell-update-progress">
+          <el-progress
+            v-if="updateBusy"
+            :percentage="updateProgress.percent"
+            :indeterminate="updateProgress.phase === 'verifying' || updateProgress.phase === 'installing' || (updateProgress.phase === 'downloading' && !updateProgress.total_bytes)"
+            :stroke-width="8"
+          />
+          <p class="shell-update-status" :class="{ 'is-error': Boolean(updateError) }">
+            {{ updateStatusText }}
+          </p>
+        </div>
+        <p v-else-if="!updateInfo.can_self_update" class="shell-update-status">
+          {{ t('updater.unsupported') }}
+        </p>
+      </div>
+      <template #footer>
+        <el-button :disabled="updateBusy" @click="updateDialogVisible = false">{{ t('updater.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="updateBusy"
+          :disabled="!updateInfo?.can_self_update || updateBusy"
+          @click="startLauncherUpdate"
+        >
+          {{ t('updater.downloadAndUpdate') }}
+        </el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ArrowLeft, ArrowRight, Close, Download, FolderOpened, Monitor, Operation, Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
-import { api } from '../api'
+import { api, formatBytes, postJSON } from '../api'
+import { isTauriRuntime } from '../tauriBridge'
 import { t } from '../i18n'
 
 type PageTitleKey = 'app.launcher' | 'app.terminal' | 'app.sftp' | 'app.backend' | 'shell.blankTitle'
@@ -618,10 +673,137 @@ async function pollSession() {
   }
 }
 
+interface LauncherUpdateInfo {
+  current_version: string
+  latest_version: string
+  update_available: boolean
+  notes: string
+  published_at: string
+  download_url: string
+  sha256: string
+  size: number
+  source: string
+  can_self_update: boolean
+}
+
+interface LauncherUpdateProgress {
+  phase: string
+  downloaded_bytes: number
+  total_bytes: number
+  percent: number
+  source: string
+  message: string
+  error: string
+}
+
+const updateInfo = ref<LauncherUpdateInfo | null>(null)
+const updateDialogVisible = ref(false)
+const updateBusy = ref(false)
+const updateError = ref('')
+const updateProgress = reactive<LauncherUpdateProgress>({
+  phase: 'idle',
+  downloaded_bytes: 0,
+  total_bytes: 0,
+  percent: 0,
+  source: '',
+  message: '',
+  error: '',
+})
+let updateStartupTimer: number | null = null
+let updateProgressTimer: number | null = null
+
+const updateStatusText = computed(() => {
+  if (updateError.value) return t('updater.failed', { error: updateError.value })
+  if (updateProgress.phase === 'downloading') {
+    const src = updateProgress.source === 'official'
+      ? t('updater.sourceOfficial')
+      : (updateProgress.source || 'mirror')
+    const base = t('updater.downloading', { source: src })
+    if (updateProgress.downloaded_bytes > 0) {
+      const dl = formatBytes(updateProgress.downloaded_bytes)
+      const total = updateProgress.total_bytes > 0 ? ` / ${formatBytes(updateProgress.total_bytes)}` : ''
+      return `${base} ${dl}${total}`
+    }
+    return base
+  }
+  if (updateProgress.phase === 'verifying') return t('updater.verifying')
+  if (updateProgress.phase === 'installing') return t('updater.installing')
+  return ''
+})
+
+function stopUpdateProgressPoll() {
+  if (updateProgressTimer !== null) {
+    window.clearInterval(updateProgressTimer)
+    updateProgressTimer = null
+  }
+}
+
+async function pollUpdateProgress() {
+  try {
+    const snap = await api<LauncherUpdateProgress>('/api/updater/progress')
+    Object.assign(updateProgress, snap)
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function checkUpdateSilently() {
+  if (!isTauriRuntime() || disposed) return
+  try {
+    const settings = await api<{ auto_check_updates?: boolean }>('/api/ui-settings')
+    if (settings.auto_check_updates === false || disposed) return
+    const result = await api<LauncherUpdateInfo>('/api/updater/check')
+    if (!disposed && result?.update_available) {
+      updateInfo.value = result
+    }
+  } catch {
+    // Silent startup check should never interrupt the user on offline/firewalled networks.
+  }
+}
+
+async function startLauncherUpdate() {
+  if (!updateInfo.value || !updateInfo.value.can_self_update || updateBusy.value) return
+  updateBusy.value = true
+  updateError.value = ''
+  Object.assign(updateProgress, {
+    phase: 'downloading',
+    downloaded_bytes: 0,
+    total_bytes: updateInfo.value.size || 0,
+    percent: 0,
+    source: updateInfo.value.source,
+    message: '',
+    error: '',
+  })
+  stopUpdateProgressPoll()
+  updateProgressTimer = window.setInterval(() => {
+    void pollUpdateProgress()
+  }, 300)
+  try {
+    await postJSON('/api/updater/install', {
+      download_url: updateInfo.value.download_url,
+      sha256: updateInfo.value.sha256,
+      total_size: updateInfo.value.size || null,
+    })
+    await pollUpdateProgress()
+  } catch (error) {
+    updateError.value = (error as Error).message || String(error)
+    updateProgress.phase = 'error'
+    updateBusy.value = false
+    stopUpdateProgressPoll()
+  }
+}
+
 function handleWindowMessage(event: MessageEvent) {
   const data = event.data || {}
   if (data.type === 'chemssh-sftp:ready' || data.type === 'chemssh-terminal:ready') {
     markTabReady(event.source as Window | null)
+  }
+  if (data.type === 'chemssh-launcher:update-found' && data.info) {
+    updateInfo.value = data.info as LauncherUpdateInfo
+  }
+  if (data.type === 'chemssh-launcher:open-update' && data.info) {
+    updateInfo.value = data.info as LauncherUpdateInfo
+    updateDialogVisible.value = true
   }
   if (data.type === 'chemssh-launcher:new-tab' && data.url) {
     const finalURL = absoluteURL(data.url)
@@ -644,10 +826,21 @@ onMounted(() => {
   pollSession()
   pollTimer = window.setInterval(pollSession, 1500)
   window.addEventListener('message', handleWindowMessage)
+  if (isTauriRuntime()) {
+    updateStartupTimer = window.setTimeout(() => {
+      updateStartupTimer = null
+      void checkUpdateSilently()
+    }, 1500)
+  }
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  if (updateStartupTimer !== null) {
+    window.clearTimeout(updateStartupTimer)
+    updateStartupTimer = null
+  }
+  stopUpdateProgressPoll()
   if (pollTimer !== undefined) {
     window.clearInterval(pollTimer)
     pollTimer = undefined

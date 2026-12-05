@@ -712,6 +712,22 @@ export function resolveTauriCommand(
       args: { profileId: body.profile_id ?? body.id ?? '', options: body.options ?? {} },
     }
   }
+  if (pathname === '/api/updater/check' && verb === 'GET') {
+    return { command: 'check_launcher_update' }
+  }
+  if (pathname === '/api/updater/progress' && verb === 'GET') {
+    return { command: 'get_launcher_update_progress' }
+  }
+  if (pathname === '/api/updater/install' && verb === 'POST') {
+    return {
+      command: 'install_launcher_update',
+      args: {
+        downloadUrl: body.download_url ?? '',
+        sha256: body.sha256 ?? '',
+        totalSize: typeof body.total_size === 'number' ? body.total_size : null,
+      },
+    }
+  }
   if (pathname === '/api/defaults' && verb === 'GET') {
     return { command: 'profile_defaults' }
   }

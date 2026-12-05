@@ -21,6 +21,26 @@
             <div class="backend-row">
               <span>{{ t('backend.version') }}</span>
               <code :title="appVersion">{{ appVersion || '-' }}</code>
+              <el-button
+                v-if="tauriMode"
+                size="small"
+                :loading="checkingUpdate"
+                @click="checkForUpdates"
+              >
+                {{ checkingUpdate ? t('backend.checkingUpdates') : t('backend.checkUpdates') }}
+              </el-button>
+              <el-button
+                v-if="tauriMode && updateCheck?.update_available"
+                size="small"
+                type="primary"
+                @click="openUpdateDialog"
+              >
+                {{ t('backend.updateNow') }}
+              </el-button>
+            </div>
+            <div v-if="tauriMode" class="backend-row backend-language-row">
+              <span>{{ t('backend.autoCheckUpdates') }}</span>
+              <el-switch :model-value="autoCheckUpdates" @change="toggleAutoCheckUpdates" />
             </div>
           </div>
         </section>
@@ -130,6 +150,22 @@ const notice = ref('')
 const noticeType = ref<'success' | 'info' | 'warning' | 'error'>('info')
 const importInput = ref<HTMLInputElement | null>(null)
 const appVersion = ref('')
+const tauriMode = isTauriRuntime()
+const autoCheckUpdates = ref(true)
+const checkingUpdate = ref(false)
+interface LauncherUpdateCheck {
+  current_version: string
+  latest_version: string
+  update_available: boolean
+  notes: string
+  published_at: string
+  download_url: string
+  sha256: string
+  size: number
+  source: string
+  can_self_update: boolean
+}
+const updateCheck = ref<LauncherUpdateCheck | null>(null)
 const detectedSystemLanguage = systemLanguageTag()
 const languageOptions = computed(() => [
   { label: t('language.system'), value: 'system' },
@@ -175,6 +211,59 @@ async function refreshVersion() {
   } catch {
     appVersion.value = ''
   }
+}
+
+async function loadUpdatePreference() {
+  if (!tauriMode) return
+  try {
+    const settings = await api<{ auto_check_updates?: boolean }>('/api/ui-settings')
+    autoCheckUpdates.value = settings.auto_check_updates !== false
+  } catch {
+    autoCheckUpdates.value = true
+  }
+}
+
+async function toggleAutoCheckUpdates(value: string | number | boolean) {
+  const next = Boolean(value)
+  const prev = autoCheckUpdates.value
+  autoCheckUpdates.value = next
+  try {
+    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
+    await api('/api/ui-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ ...currentSettings, auto_check_updates: next })
+    })
+    setNotice(t('backend.updateSettingSaved'), 'success')
+  } catch {
+    autoCheckUpdates.value = prev
+    setNotice(t('backend.updateSettingFailed'), 'error')
+  }
+}
+
+async function checkForUpdates() {
+  if (!tauriMode || checkingUpdate.value) return
+  checkingUpdate.value = true
+  try {
+    const result = await api<LauncherUpdateCheck>('/api/updater/check')
+    updateCheck.value = result
+    if (result.update_available) {
+      setNotice(t('backend.updateAvailable', { version: result.latest_version }), 'success')
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'chemssh-launcher:update-found', info: result }, window.location.origin)
+      }
+    } else {
+      setNotice(t('backend.upToDate'), 'info')
+    }
+  } catch (error) {
+    setNotice(t('backend.updateCheckFailed', { error: (error as Error).message || String(error) }), 'error')
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+function openUpdateDialog() {
+  if (!updateCheck.value || !window.parent || window.parent === window) return
+  window.parent.postMessage({ type: 'chemssh-launcher:open-update', info: updateCheck.value }, window.location.origin)
 }
 
 async function openConfigDir() {
@@ -255,7 +344,7 @@ async function importProfiles(event: Event) {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshAll(), refreshVersion()])
+  await Promise.all([refreshAll(), refreshVersion(), loadUpdatePreference()])
   window.setInterval(refreshAll, 2500)
 })
 </script>

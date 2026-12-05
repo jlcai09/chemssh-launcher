@@ -16,6 +16,10 @@ pub const DEFAULT_TERMINAL_SCROLLBACK: u32 = 5000;
 pub const MIN_TERMINAL_SCROLLBACK: u32 = 1000;
 pub const MAX_TERMINAL_SCROLLBACK: u32 = 50000;
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UISettings {
@@ -23,6 +27,8 @@ pub struct UISettings {
     pub language: String,
     pub terminal_font_size: u32,
     pub terminal_scrollback: u32,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for UISettings {
@@ -32,6 +38,7 @@ impl Default for UISettings {
             language: LANGUAGE_SYSTEM.to_string(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
+            auto_check_updates: true,
         }
     }
 }

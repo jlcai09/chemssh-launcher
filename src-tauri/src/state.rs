@@ -17,6 +17,7 @@ use crate::commands::sftp::SftpManager;
 use crate::commands::sftp_sync::SftpOpenSyncManager;
 use crate::commands::terminal::TerminalManager;
 use crate::commands::transfer::{DownloadWorkers, ProgressSubscriptions};
+use crate::commands::updater::UpdaterManager;
 
 const MAX_LAUNCHER_LOG_LINES: usize = 2000;
 
@@ -69,6 +70,7 @@ pub struct AppState {
     pub client_identity: Arc<ClientIdentityStore>,
     pub chemssh_bridge: Arc<ChemSshBridgeManager>,
     pub installer: Arc<InstallerManager>,
+    pub updater: Arc<UpdaterManager>,
     pub proxy_base_url: String,
     pub api_token: String,
     pub proxy_listener: Arc<Mutex<Option<TcpListener>>>,
@@ -133,6 +135,7 @@ impl AppState {
             client_identity: Arc::new(ClientIdentityStore::new(client_identity_path)),
             chemssh_bridge: Arc::new(ChemSshBridgeManager::new()),
             installer: Arc::new(InstallerManager::default()),
+            updater: Arc::new(UpdaterManager::default()),
             proxy_base_url,
             api_token: generate_api_token(),
             proxy_listener: Arc::new(Mutex::new(Some(listener))),
@@ -168,6 +171,7 @@ impl AppState {
             client_identity: Arc::new(ClientIdentityStore::new(client_identity_path)),
             chemssh_bridge: Arc::new(ChemSshBridgeManager::new()),
             installer: Arc::new(InstallerManager::default()),
+            updater: Arc::new(UpdaterManager::default()),
             proxy_base_url: String::new(),
             api_token: generate_api_token(),
             proxy_listener: Arc::new(Mutex::new(None)),

@@ -113,12 +113,12 @@ const props = defineProps<{ profileId: string; embedded?: boolean }>()
 const emit = defineEmits<{ (e: 'applied', profile: Profile): void }>()
 
 const STORAGE_PREFIX = 'chemssh-launcher:installer:'
-const DEFAULT_PIP_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+const DEFAULT_PIP_INDEX = 'https://mirrors.aliyun.com/pypi/simple'
 const DEFAULT_PROXY_PREFIX = 'https://gh-proxy.com'
 
 const pipIndexPresets = computed(() => [
-  { label: t('launcher.pipPresetTuna'), value: 'https://pypi.tuna.tsinghua.edu.cn/simple' },
   { label: t('launcher.pipPresetAliyun'), value: 'https://mirrors.aliyun.com/pypi/simple' },
+  { label: t('launcher.pipPresetTuna'), value: 'https://pypi.tuna.tsinghua.edu.cn/simple' },
   { label: t('launcher.pipPresetUstc'), value: 'https://pypi.mirrors.ustc.edu.cn/simple' },
   { label: t('launcher.pipPresetTencent'), value: 'https://mirrors.cloud.tencent.com/pypi/simple' },
   { label: t('launcher.pipPresetOfficial'), value: '' }

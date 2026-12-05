@@ -2432,6 +2432,11 @@ body {
   color: #1d1d1f;
 }
 
+.lumen-window .terminal-sftp-col-resizer:hover::after,
+.lumen-window .terminal-sftp-col-resizer.is-active::after {
+  background: var(--lumen-blue);
+}
+
 .lumen-window .terminal-sftp-entry-size,
 .lumen-window .terminal-sftp-entry-time {
   color: #8e8e93;
