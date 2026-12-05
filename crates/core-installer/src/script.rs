@@ -74,8 +74,182 @@ pub fn build_install_script(p: &ScriptParams<'_>) -> String {
     out.push_str(&format!("CS_URLS={}\n", shell_quote(&p.urls.join("\n"))));
     out.push_str(&format!("CS_EXIT_DOWNLOAD={EXIT_DOWNLOAD_FAILED}\n"));
     out.push_str(INSTALL_BODY);
+    out.push_str(CONFIG_MERGE_SHELL_HEAD);
+    out.push_str(CONFIG_MERGE_PY);
+    out.push_str(CONFIG_MERGE_SHELL_TAIL);
     out
 }
+
+pub(crate) const CONFIG_MERGE_PY: &str = r#"import os, re, shutil, sys, yaml
+
+def find_missing(user_obj, tpl_obj, prefix=()):
+    out = []
+    for k, v in tpl_obj.items():
+        if k not in user_obj:
+            out.append((prefix + (k,), v))
+        elif isinstance(user_obj[k], dict) and isinstance(v, dict):
+            out.extend(find_missing(user_obj[k], v, prefix + (k,)))
+    return out
+
+def key_re(key):
+    return re.compile(r'^([ \t]*)' + re.escape(str(key)) + r'\s*:(.*)$')
+
+def find_block(lines, path):
+    start, end, min_indent = 0, len(lines), -1
+    block_indent = 0
+    for depth, key in enumerate(path):
+        pat = key_re(key)
+        found = None
+        for i in range(start, end):
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            indent = len(line) - len(line.lstrip(' '))
+            if depth > 0 and indent <= min_indent:
+                break
+            m = pat.match(line)
+            if m and (depth == 0 and indent == 0 or depth > 0 and indent > min_indent):
+                found = (i, indent)
+                break
+        if found is None:
+            return None
+        idx, indent = found
+        # Find end of this key's block
+        j = idx + 1
+        while j < end:
+            s = lines[j].strip()
+            if s and not s.startswith('#'):
+                ind = len(lines[j]) - len(lines[j].lstrip(' '))
+                if ind <= indent:
+                    break
+            j += 1
+        start, end, min_indent, block_indent = idx + 1, j, indent, indent
+    return (start, end, block_indent)
+
+def extract_tpl_snippet(tpl_lines, path, target_indent):
+    blk = find_block(tpl_lines, path)
+    if blk is None:
+        return None
+    body_start, body_end, orig_indent = blk
+    key_idx = body_start - 1
+    while body_end > body_start and not tpl_lines[body_end - 1].strip():
+        body_end -= 1
+    raw = tpl_lines[key_idx:body_end]
+    delta = target_indent - orig_indent
+    adjusted = []
+    for line in raw:
+        if not line.strip():
+            adjusted.append('\n')
+        elif delta >= 0:
+            adjusted.append((' ' * delta) + line)
+        else:
+            cut = min(-delta, len(line) - len(line.lstrip(' ')))
+            adjusted.append(line[cut:])
+    return adjusted
+
+def format_snippet(key, value, target_indent):
+    dumped = yaml.safe_dump({key: value}, sort_keys=False, allow_unicode=True)
+    pad = ' ' * target_indent
+    return [pad + l for l in dumped.splitlines(True)]
+
+def try_line_merge(user_text, tpl_text, missing):
+    lines = user_text.splitlines(True)
+    if lines and not lines[-1].endswith('\n'):
+        lines[-1] += '\n'
+    tpl_lines = tpl_text.splitlines(True)
+    for path, value in missing:
+        parent, key = path[:-1], path[-1]
+        if not parent:
+            snippet = extract_tpl_snippet(tpl_lines, path, 0) or format_snippet(key, value, 0)
+            if lines and lines[-1].strip():
+                lines.append('\n')
+            lines.extend(snippet)
+        else:
+            blk = find_block(lines, parent)
+            if blk is None:
+                return None
+            b_start, b_end, p_indent = blk
+            child_indent = p_indent + 2
+            for k in range(b_start, b_end):
+                s = lines[k].strip()
+                if s and not s.startswith('#'):
+                    child_indent = len(lines[k]) - len(lines[k].lstrip(' '))
+                    break
+            insert_at = b_end
+            while insert_at > b_start and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            snippet = extract_tpl_snippet(tpl_lines, path, child_indent) or format_snippet(key, value, child_indent)
+            lines[insert_at:insert_at] = snippet
+    return ''.join(lines)
+
+def deep_fill(user_obj, tpl_obj):
+    for k, v in tpl_obj.items():
+        if k not in user_obj:
+            user_obj[k] = v
+        elif isinstance(user_obj[k], dict) and isinstance(v, dict):
+            deep_fill(user_obj[k], v)
+
+def main():
+    user_path, tpl_path = sys.argv[1], sys.argv[2]
+    with open(user_path, 'r', encoding='utf-8') as f:
+        user_text = f.read()
+    with open(tpl_path, 'r', encoding='utf-8') as f:
+        tpl_text = f.read()
+    user_data = yaml.safe_load(user_text)
+    tpl_data = yaml.safe_load(tpl_text)
+    if not isinstance(user_data, dict) or not isinstance(tpl_data, dict):
+        return 0
+    missing = find_missing(user_data, tpl_data)
+    if not missing:
+        return 0
+    merged_text = try_line_merge(user_text, tpl_text, missing)
+    valid = False
+    if merged_text is not None:
+        try:
+            check = yaml.safe_load(merged_text)
+            if isinstance(check, dict) and not find_missing(check, tpl_data):
+                valid = True
+        except Exception:
+            valid = False
+    if not valid:
+        deep_fill(user_data, tpl_data)
+        merged_text = yaml.safe_dump(user_data, sort_keys=False, allow_unicode=True)
+    shutil.copy2(user_path, user_path + '.bak')
+    tmp_path = user_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        f.write(merged_text)
+    os.replace(tmp_path, user_path)
+    print(', '.join('.'.join(str(p) for p in path) for path, _ in missing))
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
+"#;
+
+const CONFIG_MERGE_SHELL_HEAD: &str = r#"
+if [ "$CREATED_CONFIG" != 1 ] && [ -f "$CS_DIR/config.yaml" ] && [ -f "$NEW/config.yaml" ] && [ -x "$VPY" ]; then
+  ADDED=$("$VPY" - "$CS_DIR/config.yaml" "$NEW/config.yaml" <<'__CHEMSSH_MERGE_PY__'
+"#;
+
+const CONFIG_MERGE_SHELL_TAIL: &str = r#"__CHEMSSH_MERGE_PY__
+  ) || {
+    ADDED=""
+    say "config.yaml smart merge skipped; keeping existing config"
+  }
+  if [ -n "$ADDED" ]; then
+    say "config.yaml: added new defaults: $ADDED"
+  fi
+fi
+
+VER=$(cd "$APP" && "$VPY" -c 'import backend.app as a; print(a.__version__)')
+[ "$VER" = "$CS_VERSION" ] || die "installed version $VER does not match $CS_VERSION"
+
+printf '{"version":"%s","tag":"%s","deps_fingerprint":"%s","installed_at":"%s"}\n' \
+  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
+mv "$CS_DIR/install.json.tmp" "$CS_DIR/install.json"
+say "ChemSSH $CS_VERSION is ready"
+"#;
 
 const INSTALL_BODY: &str = r#"
 say() { printf '[installer] %s\n' "$*"; }
@@ -241,8 +415,10 @@ if [ -d "$NEW/plugins" ]; then
     fi
   done
 fi
+CREATED_CONFIG=0
 if [ ! -f "$CS_DIR/config.yaml" ] && [ -f "$NEW/config.yaml" ]; then
   cp "$NEW/config.yaml" "$CS_DIR/config.yaml"
+  CREATED_CONFIG=1
   say "created default config.yaml"
 fi
 
@@ -294,14 +470,6 @@ case "$CS_ACTION" in
     fi
     ;;
 esac
-
-VER=$(cd "$APP" && "$VPY" -c 'import backend.app as a; print(a.__version__)')
-[ "$VER" = "$CS_VERSION" ] || die "installed version $VER does not match $CS_VERSION"
-
-printf '{"version":"%s","tag":"%s","deps_fingerprint":"%s","installed_at":"%s"}\n' \
-  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
-mv "$CS_DIR/install.json.tmp" "$CS_DIR/install.json"
-say "ChemSSH $CS_VERSION is ready"
 "#;
 
 #[cfg(test)]
@@ -386,5 +554,120 @@ mod tests {
         let s = build_probe_script(&d);
         assert!(s.contains("$CS_DIR/install.json"));
         assert!(s.contains("__RECORD__") && s.contains("__END__"));
+    }
+
+    fn python_with_yaml() -> Option<&'static str> {
+        for cand in ["python3", "python"] {
+            if let Ok(out) = std::process::Command::new(cand)
+                .args(["-c", "import yaml"])
+                .output()
+            {
+                if out.status.success() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn smart_config_merge_adds_missing_keys_preserving_values_and_comments() {
+        let Some(py) = python_with_yaml() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "chemssh-merge-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_cfg = dir.join("config.yaml");
+        let tpl_cfg = dir.join("tpl.yaml");
+
+        std::fs::write(
+            &user_cfg,
+            r#"# My custom server config
+server:
+  host: 127.0.0.1
+  port: 9999
+  idle_shutdown_seconds: 0 # keep alive forever
+
+viewer:
+  default_style: ball
+  ase:
+    enabled: false
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &tpl_cfg,
+            r#"server:
+  host: 127.0.0.1
+  port: 8888
+  idle_shutdown_seconds: 10800
+
+viewer:
+  default_style: stick
+  max_file_size_mb: 200
+  ase:
+    enabled: true
+    cache_ttl_minutes: 30
+
+client_cache:
+  enabled: true
+  cleanup_offline_days: 14
+"#,
+        )
+        .unwrap();
+
+        let out = std::process::Command::new(py)
+            .args([
+                "-c",
+                CONFIG_MERGE_PY,
+                user_cfg.to_str().unwrap(),
+                tpl_cfg.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "merge failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("viewer.max_file_size_mb"), "{stdout}");
+        assert!(stdout.contains("viewer.ase.cache_ttl_minutes"), "{stdout}");
+        assert!(stdout.contains("client_cache"), "{stdout}");
+
+        let merged = std::fs::read_to_string(&user_cfg).unwrap();
+        // Existing user values and comments must remain intact.
+        assert!(merged.contains("# My custom server config"));
+        assert!(merged.contains("port: 9999"));
+        assert!(merged.contains("idle_shutdown_seconds: 0 # keep alive forever"));
+        assert!(merged.contains("default_style: ball"));
+        assert!(merged.contains("enabled: false"));
+        // New keys must be present.
+        assert!(merged.contains("max_file_size_mb: 200"));
+        assert!(merged.contains("cache_ttl_minutes: 30"));
+        assert!(merged.contains("client_cache:"));
+        assert!(merged.contains("cleanup_offline_days: 14"));
+        // Backup of original config must exist.
+        assert!(dir.join("config.yaml.bak").exists());
+
+        // Second run must be a complete no-op.
+        let out2 = std::process::Command::new(py)
+            .args([
+                "-c",
+                CONFIG_MERGE_PY,
+                user_cfg.to_str().unwrap(),
+                tpl_cfg.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out2.status.success());
+        assert!(String::from_utf8_lossy(&out2.stdout).trim().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
