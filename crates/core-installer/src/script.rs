@@ -539,11 +539,23 @@ mod tests {
 
     #[test]
     fn body_is_valid_posix_shell() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
         let s = script(Action::Install, "", &[]);
         assert!(s.contains("--only-binary flashtraj \"flashtraj>=0.1.0\""));
         assert!(s.contains("optional flashtraj skipped"));
-        let out = std::process::Command::new("sh").arg("-n").arg("-c").arg(&s).output();
-        if let Ok(out) = out {
+        if let Ok(mut child) = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(s.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }
     }
