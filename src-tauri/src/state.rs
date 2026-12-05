@@ -3,8 +3,8 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use core_config::{paths, FileStore};
-use core_secret::{KeyringStore, SecretStore};
+use core_config::{paths, FileStore, ProfileStore};
+use core_secret::{EnvelopeVaultStore, KeyringStore, SecretStore};
 use core_transfer::TransferProgressStore;
 use win_native::{DragJobRegistry, FileIconService};
 
@@ -79,13 +79,43 @@ impl AppState {
         let config_dir = paths::default_dir()?;
         let profiles_path = paths::default_profiles_path()?;
         let settings_path = paths::default_settings_path()?;
+        let envelope_vault_path = paths::default_envelope_vault_path()?;
         let known_hosts_path = paths::default_known_hosts_path()?;
         let sftp_cache_dir = paths::default_sftp_open_cache_dir()?;
         let client_identity_path = paths::default_client_identity_path()?;
         let (listener, proxy_base_url) = bind_proxy_listener()?;
+
+        let profiles = Arc::new(FileStore::new(profiles_path));
+        let launcher_logs = Arc::new(LauncherLogStore::default());
+        let legacy_keyring: Arc<dyn SecretStore> = Arc::new(KeyringStore::new());
+        let vault = Arc::new(EnvelopeVaultStore::new_default(
+            envelope_vault_path,
+            Some(legacy_keyring),
+        ));
+
+        if let Ok(existing_profiles) = profiles.list() {
+            let ids: Vec<String> = existing_profiles.into_iter().map(|p| p.id).collect();
+            match vault.migrate_profiles(&ids) {
+                Ok(report) => {
+                    if report.migrated > 0 || report.cleaned_legacy > 0 {
+                        launcher_logs.push(format!(
+                            "[secrets] migrated {} legacy credential(s) to envelope vault and cleaned {} old keyring entry(s)",
+                            report.migrated, report.cleaned_legacy
+                        ));
+                    }
+                    for warn in report.warnings {
+                        launcher_logs.push(format!("[secrets] migration warning: {warn}"));
+                    }
+                }
+                Err(err) => {
+                    launcher_logs.push(format!("[secrets] legacy credential migration skipped: {err}"));
+                }
+            }
+        }
+
         Ok(Self {
-            profiles: Arc::new(FileStore::new(profiles_path)),
-            secrets: Arc::new(KeyringStore::new()),
+            profiles,
+            secrets: vault,
             config_dir,
             settings_path,
             known_hosts_path,
@@ -99,7 +129,7 @@ impl AppState {
             progress_subscriptions: Arc::new(ProgressSubscriptions::default()),
             drag_jobs: Arc::new(DragJobRegistry::new()),
             file_icons: Arc::new(FileIconService::new()),
-            launcher_logs: Arc::new(LauncherLogStore::default()),
+            launcher_logs,
             client_identity: Arc::new(ClientIdentityStore::new(client_identity_path)),
             chemssh_bridge: Arc::new(ChemSshBridgeManager::new()),
             installer: Arc::new(InstallerManager::default()),

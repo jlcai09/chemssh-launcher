@@ -35,7 +35,7 @@ impl KeyringStore {
     }
 }
 
-fn read_entry_flexible(entry: &keyring::Entry) -> Result<Option<String>, SecretError> {
+pub(crate) fn read_entry_flexible(entry: &keyring::Entry) -> Result<Option<String>, SecretError> {
     // `zalando/go-keyring` (`wincred`) stores raw UTF-8 bytes in `CredentialBlob`,
     // whereas `keyring::Entry::get_password()` on Windows expects UTF-16LE.
     // Reading raw bytes via `get_secret()` first handles Go-saved credentials directly,
@@ -68,7 +68,13 @@ impl SecretStore for KeyringStore {
         {
             // Write raw UTF-8 bytes under TargetName `chemssh-launcher:<id>:<key>` so
             // credentials remain 100% interchangeable with the Go launcher on Windows.
+            // Delete any existing entry first so an older `CRED_PERSIST_LOCAL_MACHINE`
+            // credential cannot conflict with `keyring-rs`'s `CRED_PERSIST_ENTERPRISE` write.
             let entry = self.go_compatible_entry(profile_id, key)?;
+            let _ = entry.delete_credential();
+            if let Ok(default_entry) = self.default_entry(profile_id, key) {
+                let _ = default_entry.delete_credential();
+            }
             return entry
                 .set_secret(value.as_bytes())
                 .map_err(|e| SecretError::Backend(format!("keyring write failed: {e}")));

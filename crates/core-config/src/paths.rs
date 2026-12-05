@@ -35,6 +35,10 @@ pub fn default_vault_path() -> Result<PathBuf, String> {
     Ok(default_dir()?.join("vault.json"))
 }
 
+pub fn default_envelope_vault_path() -> Result<PathBuf, String> {
+    Ok(default_dir()?.join("secrets.vault.json"))
+}
+
 pub fn default_known_hosts_path() -> Result<PathBuf, String> {
     Ok(default_dir()?.join("known_hosts"))
 }

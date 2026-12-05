@@ -2138,7 +2138,11 @@ function applySftpPathToTerminal(tab: TerminalTab, path: string) {
 // page: focus a live session, resume a tab that is still open, and only create a
 // tab when the profile has none.
 async function connectProfile(profileID: string) {
-  if (!profileID || !remoteProfiles.value.some(profile => profile.id === profileID)) return
+  if (!profileID) return
+  if (!remoteProfiles.value.some(profile => profile.id === profileID)) {
+    await syncProfilesFromLauncher()
+  }
+  if (!remoteProfiles.value.some(profile => profile.id === profileID)) return
   const live = tabs.value.find(tab => tab.profileID === profileID && tab.status === 'connected')
   if (live) {
     await activateTab(live.id)
@@ -2148,6 +2152,15 @@ async function connectProfile(profileID: string) {
   if (reusable) {
     await activateTab(reusable.id)
     await connect(reusable)
+    return
+  }
+  const blankIdle = tabs.value.find(tab => tab.status === 'idle' && !tab.profileID)
+  if (blankIdle) {
+    blankIdle.profileID = profileID
+    lastProfileID = profileID
+    persistProfile(profileID)
+    await activateTab(blankIdle.id)
+    await connect(blankIdle)
     return
   }
   const tab = await createTab(profileID)
@@ -3938,6 +3951,9 @@ onMounted(async () => {
   window.addEventListener('blur', closeSftpContextMenu)
   window.addEventListener('keydown', handleTerminalShortcut, true)
   window.addEventListener('message', handleHostMessage)
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ type: 'chemssh-terminal:ready' }, window.location.origin)
+  }
   unsubscribeProfileEvents = onProfilesChanged(() => {
     void syncProfilesFromLauncher()
   })

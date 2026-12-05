@@ -128,6 +128,7 @@ interface SftpOpenRequest {
   forceNew: boolean
 }
 const pendingSftpProfiles = new Map<string, SftpOpenRequest[]>()
+const pendingTerminalProfiles = new Map<string, string[]>()
 
 function setTabFrame(id: string, element: unknown) {
   if (element instanceof HTMLIFrameElement) tabFrames.set(id, element)
@@ -138,6 +139,7 @@ function forgetTab(id: string) {
   tabFrames.delete(id)
   readyTabs.delete(id)
   pendingSftpProfiles.delete(id)
+  pendingTerminalProfiles.delete(id)
   const reloadTimer = reloadTimers.get(id)
   if (reloadTimer !== undefined) {
     window.clearTimeout(reloadTimer)
@@ -153,12 +155,20 @@ function markTabReady(source: Window | null) {
   const tab = tabs.find(item => tabFrames.get(item.id)?.contentWindow === source)
   if (!tab) return
   readyTabs.add(tab.id)
-  const queued = pendingSftpProfiles.get(tab.id)
-  if (!queued) return
-  pendingSftpProfiles.delete(tab.id)
-  queued.forEach(request =>
-    postToTab(tab.id, { type: 'chemssh-sftp:open-profile', profile: request.profile, path: request.path, forceNew: request.forceNew })
-  )
+  const queuedSftp = pendingSftpProfiles.get(tab.id)
+  if (queuedSftp) {
+    pendingSftpProfiles.delete(tab.id)
+    queuedSftp.forEach(request =>
+      postToTab(tab.id, { type: 'chemssh-sftp:open-profile', profile: request.profile, path: request.path, forceNew: request.forceNew })
+    )
+  }
+  const queuedTerminal = pendingTerminalProfiles.get(tab.id)
+  if (queuedTerminal) {
+    pendingTerminalProfiles.delete(tab.id)
+    queuedTerminal.forEach(profile =>
+      postToTab(tab.id, { type: 'chemssh-launcher:terminal-connect', profile })
+    )
+  }
 }
 
 const activeTab = computed(() => tabs.find(tab => tab.id === activeID.value))
@@ -330,6 +340,7 @@ function reloadActive() {
   const url = tab.url
   readyTabs.delete(tab.id)
   pendingSftpProfiles.delete(tab.id)
+  pendingTerminalProfiles.delete(tab.id)
   tab.url = 'about:blank'
   const previous = reloadTimers.get(tab.id)
   if (previous !== undefined) window.clearTimeout(previous)
@@ -384,6 +395,15 @@ function isSftpTabURL(url: string) {
   try {
     const parsed = new URL(url, window.location.origin)
     return parsed.origin === window.location.origin && parsed.pathname === '/sftp'
+  } catch {
+    return false
+  }
+}
+
+function isTerminalTabURL(url: string) {
+  try {
+    const parsed = new URL(url, window.location.origin)
+    return parsed.origin === window.location.origin && parsed.pathname === '/terminal'
   } catch {
     return false
   }
@@ -514,11 +534,21 @@ function nudgeTerminalTab(id: string, url: string) {
   }
   if (parsed.origin !== window.location.origin || parsed.pathname !== '/terminal') return
   const profile = parsed.searchParams.get('profile') || ''
-  if (profile) postToTab(id, { type: 'chemssh-launcher:terminal-connect', profile })
+  if (!profile) return
+  if (readyTabs.has(id)) {
+    postToTab(id, { type: 'chemssh-launcher:terminal-connect', profile })
+  } else {
+    const queued = pendingTerminalProfiles.get(id) || []
+    queued.push(profile)
+    pendingTerminalProfiles.set(id, queued)
+  }
 }
 
 function openOrFocus(title: string, url: string) {
-  const existing = findTabByURL(url)
+  const existing = isTerminalTabURL(url)
+    ? (tabs.find(tab => isTerminalTabURL(tab.url) && tab.id === activeID.value) ||
+       tabs.find(tab => isTerminalTabURL(tab.url)))
+    : findTabByURL(url)
   if (existing) {
     if (title && !existing.titleKey) existing.title = title
     activate(existing.id)
@@ -590,7 +620,7 @@ async function pollSession() {
 
 function handleWindowMessage(event: MessageEvent) {
   const data = event.data || {}
-  if (data.type === 'chemssh-sftp:ready') {
+  if (data.type === 'chemssh-sftp:ready' || data.type === 'chemssh-terminal:ready') {
     markTabReady(event.source as Window | null)
   }
   if (data.type === 'chemssh-launcher:new-tab' && data.url) {
