@@ -431,16 +431,46 @@ case "$CS_ACTION" in
     ;;
 esac
 
+OFFICIAL_PYPI="https://pypi.org/simple"
+PIP_CONSTRAINTS=""
+
+is_official_pypi() {
+  case "${1%/}" in
+    ""|"https://pypi.org/simple"|"https://pypi.python.org/simple") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+pip_install_with_fallback() {
+  if [ -n "$PIP_CONSTRAINTS" ]; then
+    set -- -c "$PIP_CONSTRAINTS" "$@"
+  fi
+  if [ -n "$CS_PIP_INDEX" ]; then
+    if (cd "$APP" && "$VPY" -m pip install -i "$CS_PIP_INDEX" "$@"); then
+      return 0
+    fi
+    if ! is_official_pypi "$CS_PIP_INDEX"; then
+      say "mirror install failed, retrying with official PyPI ($OFFICIAL_PYPI)"
+      if (cd "$APP" && "$VPY" -m pip install -i "$CS_PIP_INDEX" --extra-index-url "$OFFICIAL_PYPI" "$@"); then
+        return 0
+      fi
+      (cd "$APP" && "$VPY" -m pip install -i "$OFFICIAL_PYPI" "$@")
+      return $?
+    fi
+    return 1
+  else
+    (cd "$APP" && "$VPY" -m pip install "$@")
+  fi
+}
+
 case "$CS_ACTION" in
   install|repair|update_full)
-    set -- install
-    if [ -n "$CS_PIP_INDEX" ]; then set -- "$@" -i "$CS_PIP_INDEX"; fi
     PYOK=$("$VPY" -c 'import sys; print(1 if sys.version_info < (3, 13) else 0)' 2>/dev/null || echo 0)
     GLIBC=$(ldd --version 2>&1 | head -n 1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
     if [ "$PYOK" = 1 ] && [ -n "$GLIBC" ] && [ -f "$APP/constraints-oldlinux.txt" ] \
        && awk -v v="$GLIBC" 'BEGIN{split(v,a,"."); exit !(a[1]+0 < 2 || (a[1]+0 == 2 && a[2]+0 < 28))}'; then
       say "old glibc $GLIBC detected, using constraints-oldlinux.txt"
-      set -- "$@" -c "$APP/constraints-oldlinux.txt"
+      PIP_CONSTRAINTS="$APP/constraints-oldlinux.txt"
     fi
     say "installing Python dependencies (this can take a few minutes)"
     if [ -n "$CS_PIP_INDEX" ]; then
@@ -448,10 +478,10 @@ case "$CS_ACTION" in
     else
       "$VPY" -m pip install --upgrade pip >/dev/null 2>&1 || say "pip upgrade skipped"
     fi
-    (cd "$APP" && "$VPY" -m pip "$@" -e .)
+    pip_install_with_fallback -e .
     [ -e "$CS_DIR/.venv/bin/chemssh" ] || die "chemssh entry point was not installed"
     say "trying optional flashtraj package"
-    if (cd "$APP" && "$VPY" -m pip "$@" --only-binary flashtraj "flashtraj>=0.1.0"); then
+    if pip_install_with_fallback --only-binary flashtraj "flashtraj>=0.1.0"; then
       say "optional flashtraj installed"
     else
       say "optional flashtraj skipped (unsupported or unavailable on this system)"
@@ -459,10 +489,8 @@ case "$CS_ACTION" in
     ;;
   update_fast)
     if ! "$VPY" -c 'import flashtraj' >/dev/null 2>&1; then
-      set -- install
-      if [ -n "$CS_PIP_INDEX" ]; then set -- "$@" -i "$CS_PIP_INDEX"; fi
       say "trying optional flashtraj package"
-      if (cd "$APP" && "$VPY" -m pip "$@" --only-binary flashtraj "flashtraj>=0.1.0"); then
+      if pip_install_with_fallback --only-binary flashtraj "flashtraj>=0.1.0"; then
         say "optional flashtraj installed"
       else
         say "optional flashtraj skipped (unsupported or unavailable on this system)"
@@ -545,6 +573,9 @@ mod tests {
         let s = script(Action::Install, "", &[]);
         assert!(s.contains("--only-binary flashtraj \"flashtraj>=0.1.0\""));
         assert!(s.contains("optional flashtraj skipped"));
+        assert!(s.contains("pip_install_with_fallback"));
+        assert!(s.contains("https://pypi.org/simple"));
+        assert!(s.contains("--extra-index-url"));
         if let Ok(mut child) = Command::new("sh")
             .arg("-n")
             .stdin(Stdio::piped())
