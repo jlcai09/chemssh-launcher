@@ -648,7 +648,7 @@ const zh: Record<keyof typeof en, string> = {
   'backend.languageSaveFailed': '语言设置保存失败',
   'backend.systemLanguage': '系统语言',
   'backend.version': '版本',
-  'backend.autoCheckUpdates': '启动时自动检查更新',
+  'backend.autoCheckUpdates': '自动检查更新',
   'backend.checkUpdates': '检查更新',
   'backend.checkingUpdates': '检查中…',
   'backend.updateAvailable': '发现新版本 v{version}',

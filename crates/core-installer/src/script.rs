@@ -274,6 +274,12 @@ case "$CS_ACTION" in
     fi
     (cd "$APP" && "$VPY" -m pip "$@" -e .)
     [ -e "$CS_DIR/.venv/bin/chemssh" ] || die "chemssh entry point was not installed"
+    say "trying optional flashtraj package"
+    if (cd "$APP" && "$VPY" -m pip "$@" --only-binary flashtraj "flashtraj>=0.1.0"); then
+      say "optional flashtraj installed"
+    else
+      say "optional flashtraj skipped (unsupported or unavailable on this system)"
+    fi
     ;;
 esac
 
@@ -354,6 +360,8 @@ mod tests {
     #[test]
     fn body_is_valid_posix_shell() {
         let s = script(Action::Install, "", &[]);
+        assert!(s.contains("--only-binary flashtraj \"flashtraj>=0.1.0\""));
+        assert!(s.contains("optional flashtraj skipped"));
         let out = std::process::Command::new("sh").arg("-n").arg("-c").arg(&s).output();
         if let Ok(out) = out {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

@@ -234,6 +234,7 @@ pub async fn check_launcher_update(
     state: State<'_, AppState>,
 ) -> Result<LauncherUpdateCheck, String> {
     let mut last_err = String::new();
+    let mut saw_not_found_prefix: Option<String> = None;
     let mut fetched: Option<(ReleaseManifest, String)> = None;
 
     for (idx, &prefix) in SOURCE_PREFIXES.iter().enumerate() {
@@ -267,8 +268,33 @@ pub async fn check_launcher_update(
                 }
             },
             Err(err) => {
+                // HTTP 404 means the server is reachable, but the latest GitHub Release
+                // does not publish `launcher-latest.json` yet (e.g. only legacy 0.3.x releases exist).
+                if err.contains("404") {
+                    saw_not_found_prefix = Some(prefix.to_string());
+                    break;
+                }
                 last_err = err;
             }
+        }
+    }
+
+    if fetched.is_none() {
+        if let Some(prefix) = saw_not_found_prefix {
+            state.updater.set_preferred_prefix(prefix.clone());
+            let current = APP_VERSION.to_string();
+            return Ok(LauncherUpdateCheck {
+                current_version: current.clone(),
+                latest_version: current,
+                update_available: false,
+                notes: String::new(),
+                published_at: String::new(),
+                download_url: String::new(),
+                sha256: String::new(),
+                size: 0,
+                source: source_label(&prefix),
+                can_self_update: false,
+            });
         }
     }
 

@@ -20,6 +20,7 @@ import {
   ElProgress,
   ElSegmented,
   ElSelect,
+  ElSwitch,
   ElTag,
   ElTooltip,
 } from 'element-plus'
@@ -50,6 +51,7 @@ const components = [
   ElProgress,
   ElSegmented,
   ElSelect,
+  ElSwitch,
   ElTag,
   ElTooltip,
 ]
