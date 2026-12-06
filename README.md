@@ -385,8 +385,9 @@ src-tauri/                Tauri v2 desktop shell, IPC commands, ChemSSH proxy, s
 frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js (pnpm)
 docs/                     Design and migration specifications (e.g. tauri-0.4.0-spec.md)
 .github/workflows/        CI (tauri-ci.yml) and GitHub Release (tauri-release.yml)
-cmd/, internal/           Legacy Go (v0.3.x) implementation retained as behavioral reference
 ```
+
+> Legacy Go (v0.3.x) code is archived on the `go` branch.
 
 </details>
 

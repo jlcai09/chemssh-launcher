@@ -17,7 +17,7 @@ export interface ArchiveTools {
 
 type ArchiveToolName = 'tar' | 'zstd' | 'gzip' | 'xz' | 'unzip' | 'seven_zip'
 
-// Longest suffixes first, mirroring internal/archive/archive.go.
+// Longest suffixes first, mirroring crates/core-transfer/src/archive.rs.
 const EXTRACT_SUFFIXES: [suffix: string, tools: ArchiveToolName[]][] = [
   ['.tar.zst', ['tar', 'zstd']],
   ['.tzst', ['tar', 'zstd']],

@@ -10,18 +10,9 @@
 *.so
 *.dylib
 
-# Go build/test output
+# Build output
 /bin/
 /dist/
-/.gocache/
-/.gocache-hostkey/
-/.gocache-*/
-/.codex-gocache-*/
-/.codex-gotmp-*/
-/.gotmp-test/
-/.gomodcache/
-/.gopath/
-*.test
 *.out
 coverage.*
 
@@ -33,7 +24,6 @@ coverage.*
 /frontend/node_modules/
 /frontend/dist/
 /frontend/.vite/
-/internal/gui/static/vue/
 
 # Local config/secrets generated during manual testing
 /profiles.json

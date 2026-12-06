@@ -12,7 +12,7 @@ The launcher exists because ChemSSH is usually run on a remote Linux server or H
 - Desktop shell: **Tauri v2** (`tauri = "2"`), reusing the Vue 3 frontend (`frontend/`, built with `pnpm`).
 - SSH/SFTP implementation: `russh` and `russh-sftp` (pure Rust async, no system `ssh` requirement).
 - Runtime dependencies: no Python, no Node, no Electron, no system `ssh` requirement.
-- Legacy Go code (`cmd/`, `internal/`, `tools/build/`) from v0.3.x is retained only as behavioral reference.
+- Legacy Go code (`cmd/`, `internal/`, `tools/build/`) from v0.3.x has been removed from `tauri` and is archived on the `go` branch for behavioral reference.
 
 
 ## Encoding
@@ -276,6 +276,11 @@ Prompt defaults:
 
 ## Build Configuration
 
+Frontend package manager rules:
+- Use **`pnpm`** exclusively for all frontend dependencies, scripts, CI, and Tauri CLI invocations — do not use `npm`, `npx`, or `yarn`.
+- Never generate or commit `package-lock.json`; keep `frontend/pnpm-lock.yaml` and `frontend/pnpm-workspace.yaml` committed.
+- Install dependencies with `pnpm --dir frontend install --frozen-lockfile` and run frontend scripts from the repository root via `pnpm --dir frontend run <script>`.
+
 Rust + Tauri v2 builds (run from repository root):
 
 ```bash
@@ -308,7 +313,7 @@ src-tauri/                Tauri v2 desktop shell, IPC commands, ChemSSH proxy, p
 frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js (pnpm)
 ```
 
-Legacy Go packages (`cmd/`, `internal/`, `tools/build/`) remain as v0.3.x reference.
+Legacy Go packages from v0.3.x are archived on the `go` branch.
 
 ## Testing Expectations
 
@@ -353,7 +358,7 @@ Tunnel integration tests can be added later with a local SSH test server or manu
 - Do not fail a session because the reverse channel or the bridge file failed; warn and degrade.
 - Do not rewrite custom user commands behind their back.
 - Do not require ChemSSH to listen on a public interface.
-- Do not assume the remote machine has npm, conda, module, or bash unless the user configured commands accordingly.
+- Do not assume the remote machine has pnpm, Node.js, conda, module, or bash unless the user configured commands accordingly.
 
 ## Manual Smoke Test
 

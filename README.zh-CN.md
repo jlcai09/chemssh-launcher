@@ -385,8 +385,9 @@ src-tauri/                Tauri v2 桌面壳、IPC 命令、ChemSSH 代理与自
 frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js（pnpm）
 docs/                     设计与迁移规范文档（如 tauri-0.4.0-spec.md）
 .github/workflows/        CI（tauri-ci.yml）与 GitHub Release（tauri-release.yml）
-cmd/, internal/           旧版 Go（0.3.x）实现，保留作为行为参考
 ```
+
+> 旧版 Go（0.3.x）代码已归档在 `go` 分支。
 
 </details>
 
