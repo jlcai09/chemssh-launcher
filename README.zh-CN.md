@@ -380,7 +380,6 @@ crates/core-installer/    远端 ChemSSH 清单、选项与 POSIX 安装脚本
 crates/win-native/        Windows OLE 异步拖出与系统文件图标
 src-tauri/                Tauri v2 桌面壳、IPC 命令、ChemSSH 代理与自更新器
 frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js（pnpm）
-docs/                     设计与迁移规范文档（如 tauri-0.4.0-spec.md）
 .github/workflows/        CI（tauri-ci.yml）与 GitHub Release（tauri-release.yml）
 ```
 

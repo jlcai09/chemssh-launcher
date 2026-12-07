@@ -2157,7 +2157,9 @@ p,
 }
 
 .backend-notice {
-  margin: 0 12px 12px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
 }
 
 .backend-actions {
@@ -2348,7 +2350,7 @@ p,
   transform: translateY(-1px);
 }
 
-.el-button--primary {
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
   --el-button-bg-color: var(--accent);
   --el-button-border-color: var(--accent);
   --el-button-hover-bg-color: var(--accent-hover);
@@ -2358,7 +2360,7 @@ p,
   box-shadow: 0 2px 8px rgba(14, 116, 144, 0.22);
 }
 
-.el-button--primary:not(.is-disabled):hover {
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain):not(.is-disabled):hover {
   box-shadow: 0 6px 18px rgba(14, 116, 144, 0.32);
 }
 
@@ -2585,7 +2587,7 @@ body,
 
 .header-actions .el-button--primary.is-circle,
 .toolbar-actions .el-button--primary.is-circle,
-.el-button--primary {
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
   border-color: var(--accent);
   background: var(--accent) !important;
   color: #ffffff;
@@ -2595,11 +2597,25 @@ body,
 .header-actions .el-button--primary.is-circle:focus-visible,
 .toolbar-actions .el-button--primary.is-circle:not(.is-disabled):hover,
 .toolbar-actions .el-button--primary.is-circle:not(.is-disabled):focus-visible,
-.el-button--primary:not(.is-disabled):hover,
-.el-button--primary:not(.is-disabled):focus-visible {
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain):not(.is-disabled):hover,
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain):not(.is-disabled):focus-visible {
   border-color: var(--accent-hover);
   background: var(--accent-hover) !important;
   color: #ffffff;
+}
+
+.el-button--primary.is-text,
+.el-button--primary.is-link {
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+  box-shadow: none;
+}
+
+.el-button--primary.is-text:not(.is-disabled):hover,
+.el-button--primary.is-text:not(.is-disabled):focus-visible {
+  background: var(--accent-weak);
+  color: var(--accent-hover);
 }
 
 .header-actions .el-button--danger.is-circle,

@@ -1081,15 +1081,21 @@ async function dropProfile(target: Profile) {
 async function openProfileMenu(profile: Profile, event: MouseEvent) {
   suppressProfileClickUntil = 0
   closeProfileMenu()
-  const menuWidth = 190
-  const menuHeight = 122
-  const x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuWidth - 8))
-  const y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuHeight - 8))
+  const anchorX = event.clientX
+  const anchorY = event.clientY
   if (!(await selectProfile(profile))) return
   profileMenu.profileID = profile.id
-  profileMenu.x = x
-  profileMenu.y = y
+  profileMenu.x = Math.max(8, Math.min(anchorX, window.innerWidth - 198))
+  profileMenu.y = Math.max(8, Math.min(anchorY, window.innerHeight - 240))
   profileMenu.visible = true
+  void nextTick(() => {
+    if (!profileMenu.visible) return
+    const el = document.querySelector<HTMLElement>('.profile-context-menu')
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    profileMenu.x = Math.max(8, Math.min(anchorX, window.innerWidth - rect.width - 8))
+    profileMenu.y = Math.max(8, Math.min(anchorY, window.innerHeight - rect.height - 8))
+  })
 }
 
 function closeProfileMenu() {

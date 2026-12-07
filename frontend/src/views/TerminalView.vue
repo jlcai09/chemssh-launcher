@@ -1754,6 +1754,22 @@ async function ensureSftpArchiveFormats(tab: TerminalTab) {
   }
 }
 
+function clampTerminalMenuToViewport(
+  menu: { visible: boolean; x: number; y: number },
+  selector: string,
+  anchorX: number,
+  anchorY: number
+) {
+  void nextTick(() => {
+    if (!menu.visible) return
+    const el = document.querySelector<HTMLElement>(selector)
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    menu.x = Math.max(8, Math.min(anchorX, window.innerWidth - rect.width - 8))
+    menu.y = Math.max(8, Math.min(anchorY, window.innerHeight - rect.height - 8))
+  })
+}
+
 function openSftpContextMenu(entry: FileEntry | null, event: MouseEvent) {
   const tab = activeTab.value
   if (!tab?.sftp.open || tab.status !== 'connected') return
@@ -1768,12 +1784,15 @@ function openSftpContextMenu(entry: FileEntry | null, event: MouseEvent) {
   } else {
     clearSftpSelection()
   }
-  void ensureSftpArchiveFormats(tab)
-  const menuWidth = 196
-  const menuHeight = 320
-  sftpMenu.x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuWidth - 8))
-  sftpMenu.y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuHeight - 8))
+  const anchorX = event.clientX
+  const anchorY = event.clientY
+  sftpMenu.x = Math.max(8, Math.min(anchorX, window.innerWidth - 204))
+  sftpMenu.y = Math.max(8, Math.min(anchorY, window.innerHeight - 400))
   sftpMenu.visible = true
+  clampTerminalMenuToViewport(sftpMenu, '.terminal-sftp-context-menu', anchorX, anchorY)
+  void ensureSftpArchiveFormats(tab).then(() => {
+    clampTerminalMenuToViewport(sftpMenu, '.terminal-sftp-context-menu', anchorX, anchorY)
+  })
 }
 
 function closeSftpContextMenu() {
@@ -3139,12 +3158,13 @@ function handleTerminalContextMenu(event: MouseEvent) {
     }
     return
   }
-  const menuW = 176
-  const menuH = 220
-  termContextMenu.x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuW - 8))
-  termContextMenu.y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuH - 8))
+  const anchorX = event.clientX
+  const anchorY = event.clientY
+  termContextMenu.x = Math.max(8, Math.min(anchorX, window.innerWidth - 184))
+  termContextMenu.y = Math.max(8, Math.min(anchorY, window.innerHeight - 240))
   termContextMenu.hasSelection = Boolean(selection)
   termContextMenu.visible = true
+  clampTerminalMenuToViewport(termContextMenu, '.terminal-context-menu', anchorX, anchorY)
 }
 
 function runTerminalContextAction(action: 'copy' | 'paste' | 'selectAll' | 'clear' | 'search' | 'duplicate') {

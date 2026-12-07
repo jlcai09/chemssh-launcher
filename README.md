@@ -380,7 +380,6 @@ crates/core-installer/    Remote ChemSSH manifest, options, and POSIX install sc
 crates/win-native/        Windows OLE drag-out and native file icon helpers
 src-tauri/                Tauri v2 desktop shell, IPC commands, ChemSSH proxy, self-updater
 frontend/                 Vue 3 + TypeScript + Vite + Element Plus + xterm.js (pnpm)
-docs/                     Design and migration specifications (e.g. tauri-0.4.0-spec.md)
 .github/workflows/        CI (tauri-ci.yml) and GitHub Release (tauri-release.yml)
 ```
 

@@ -2,6 +2,15 @@
   <section class="backend-view">
     <div class="backend-grid">
       <div class="backend-side">
+        <el-alert
+          v-if="notice"
+          class="backend-notice"
+          :title="notice"
+          :type="noticeType"
+          show-icon
+          closable
+          @close="notice = ''"
+        />
         <section class="settings-section backend-preferences">
           <div class="panel-header">
             <div>
@@ -22,9 +31,18 @@
               <span>{{ t('backend.systemLanguage') }}</span>
               <code :title="detectedSystemLanguage">{{ detectedSystemLanguage || '-' }}</code>
             </div>
-            <div class="backend-row">
+            <div class="backend-row backend-version-row">
               <span>{{ t('backend.version') }}</span>
-              <code :title="appVersion">{{ appVersion || '-' }}</code>
+              <div class="backend-version-value">
+                <code :title="appVersion">{{ appVersion || '-' }}</code>
+                <el-tag
+                  v-if="tauriMode && updateCheck"
+                  size="small"
+                  :type="updateCheck.update_available ? 'warning' : 'success'"
+                >
+                  {{ updateCheck.update_available ? `v${updateCheck.latest_version}` : t('backend.upToDate') }}
+                </el-tag>
+              </div>
               <el-button
                 v-if="tauriMode"
                 size="small"
@@ -42,16 +60,16 @@
                 {{ t('backend.updateNow') }}
               </el-button>
             </div>
-            <div v-if="tauriMode" class="backend-row backend-language-row">
-              <span>{{ t('backend.autoCheckUpdates') }}</span>
+            <div v-if="tauriMode" class="backend-row backend-switch-row">
+              <span class="backend-switch-label">{{ t('backend.autoCheckUpdates') }}</span>
               <el-switch :model-value="autoCheckUpdates" @change="toggleAutoCheckUpdates" />
             </div>
-            <div v-if="tauriMode" class="backend-row backend-language-row">
-              <span>{{ t('backend.closeToTray') }}</span>
+            <div v-if="tauriMode" class="backend-row backend-switch-row">
+              <span class="backend-switch-label">{{ t('backend.closeToTray') }}</span>
               <el-switch :model-value="closeToTray" @change="toggleCloseToTray" />
             </div>
-            <div v-if="tauriMode" class="backend-row backend-language-row">
-              <span>{{ t('backend.confirmCloseActive') }}</span>
+            <div v-if="tauriMode" class="backend-row backend-switch-row">
+              <span class="backend-switch-label">{{ t('backend.confirmCloseActive') }}</span>
               <el-switch :model-value="confirmCloseActive" @change="toggleConfirmCloseActive" />
             </div>
           </div>
@@ -114,7 +132,6 @@
             </div>
             <input ref="importInput" class="hidden-input" type="file" accept="application/json,.json" @change="importProfiles" />
           </div>
-          <el-alert v-if="notice" class="backend-notice" :title="notice" :type="noticeType" show-icon :closable="false" />
         </section>
       </div>
 
@@ -218,6 +235,7 @@ async function changeLanguage(value: string | number | boolean) {
 function setNotice(message: string, type: typeof noticeType.value = 'info') {
   notice.value = message
   noticeType.value = type
+  ElMessage({ message, type, grouping: true })
 }
 
 async function refreshBackendInfo() {
@@ -412,7 +430,6 @@ async function importProfiles(event: Event) {
     body: text
   })
   setNotice(t('backend.configImported'), 'success')
-  ElMessage.success(t('backend.configImported'))
   await refreshAll()
 }
 

@@ -2080,8 +2080,51 @@ body {
   color: #d0372c;
 }
 
+.lumen-window .backend-row .el-switch {
+  justify-self: start;
+  width: fit-content;
+}
+
+.lumen-window .backend-row.backend-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.lumen-window .backend-switch-label {
+  flex: 1;
+  min-width: 0;
+  color: var(--lumen-ink-2);
+  line-height: 1.45;
+}
+
+.lumen-window .backend-switch-row .el-switch {
+  flex: 0 0 auto;
+  width: fit-content;
+}
+
+.lumen-window .backend-version-value {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lumen-window .backend-version-value code {
+  flex: 0 1 auto;
+}
+
+.lumen-window .backend-version-row .el-tag {
+  grid-column: auto;
+  flex: none;
+}
+
 .lumen-window .backend-notice {
-  margin: 0 16px 12px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  border-radius: 10px;
 }
 
 .lumen-window .backend-log {
@@ -4426,7 +4469,7 @@ body {
   position: relative;
   display: flex;
   align-items: center;
-  width: 170px;
+  width: 136px;
   flex: none;
 }
 
