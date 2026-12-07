@@ -27,8 +27,10 @@ import {
 import 'element-plus/dist/index.css'
 import './styles.css'
 import './lumen.css'
+import './dark.css'
 import App from './App.vue'
 import { initLocale } from './i18n'
+import { initTheme } from './theme'
 
 const app = createApp(App)
 
@@ -60,7 +62,7 @@ for (const component of components) {
 }
 
 async function bootstrap() {
-  await initLocale()
+  await Promise.all([initLocale(), initTheme()])
   const isTopTauri = isTauri() && window.top === window
   if (isTopTauri) {
     // Install native drag bindings & event listeners before mounting views so

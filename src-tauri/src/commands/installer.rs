@@ -29,7 +29,7 @@ use crate::state::AppState;
 
 const MAX_JOB_LINES: usize = 4000;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 40);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------------
@@ -715,7 +715,7 @@ pub async fn installer_check(
     host_key_policy: Option<HostKeyPolicy>,
 ) -> Result<InstallerCheck, String> {
     let app_state = state.inner().clone();
-    // Run the probe in an isolated background task capped at CHECK_TIMEOUT (10s)
+    // Run the probe in an isolated background task capped at CHECK_TIMEOUT (20s)
     // so slow networks or hung remote endpoints never block saving profiles or other UI actions.
     let task = tokio::spawn(async move {
         let prep = prepare(&app_state, &profile_id, options, host_key_policy, false, 3).await?;
@@ -845,7 +845,7 @@ fn profile_commands(existing_pre_start: &str, dir_expr: &str) -> (String, String
     }
     pre_start.push_str(&cd_line);
     let start = format!(
-        "source \"{dir_expr}/.venv/bin/activate\"\nunset PS1\nexport CONDA_CHANGEPS1=false\nexport VIRTUAL_ENV_DISABLE_PROMPT=1\nchemssh --config \"{dir_expr}/config.yaml\""
+        "unset PS1\n\"{dir_expr}/.venv/bin/chemssh\" --config \"{dir_expr}/config.yaml\""
     );
     (pre_start, start)
 }
@@ -892,8 +892,10 @@ mod tests {
     fn profile_commands_use_installed_layout_and_replace_old_cd_lines() {
         let (pre, start) = profile_commands("module load python\n", "$HOME/.chemssh");
         assert_eq!(pre, "module load python\ncd \"$HOME/.chemssh/app\"");
-        assert!(start.starts_with("source \"$HOME/.chemssh/.venv/bin/activate\"\n"));
-        assert!(start.ends_with("chemssh --config \"$HOME/.chemssh/config.yaml\""));
+        assert_eq!(
+            start,
+            "unset PS1\n\"$HOME/.chemssh/.venv/bin/chemssh\" --config \"$HOME/.chemssh/config.yaml\""
+        );
         let (pre_again, _) = profile_commands(&pre, "$HOME/.chemssh");
         assert_eq!(pre_again, pre);
         let (replaced, _) = profile_commands(

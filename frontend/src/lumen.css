@@ -4153,3 +4153,517 @@ body {
   color: #1d1d1f;
   text-decoration: underline;
 }
+
+/* ---------------------------------------------------------------- UX upgrades */
+
+.terminal-sftp-filterbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--lumen-sep);
+}
+
+.terminal-sftp-filter-icon {
+  color: var(--lumen-muted);
+  font-size: 13px;
+  flex: none;
+}
+
+.terminal-sftp-filter-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--lumen-hairline);
+  border-radius: 5px;
+  background: var(--lumen-card);
+  color: var(--lumen-ink);
+  font-size: 12px;
+  outline: none;
+}
+
+.terminal-sftp-filter-input:focus {
+  border-color: var(--lumen-blue);
+  box-shadow: var(--ring);
+}
+
+.terminal-sftp-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-muted);
+  cursor: pointer;
+}
+
+.terminal-sftp-filter-clear:hover {
+  color: var(--lumen-ink);
+  background: var(--lumen-sep);
+}
+
+.terminal-sftp-entry-icon {
+  position: relative;
+}
+
+.terminal-sftp-link-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  font-size: 9px;
+  color: var(--lumen-blue);
+  background: var(--lumen-card);
+  border-radius: 999px;
+}
+
+.terminal-sftp-link-badge.is-broken {
+  color: var(--lumen-red);
+}
+
+.terminal-sftp-spacer {
+  flex: none;
+  width: 100%;
+  pointer-events: none;
+}
+
+.terminal-tab-activity {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lumen-blue);
+  flex: none;
+}
+
+.terminal-snippets-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.terminal-snippets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.terminal-snippet-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.terminal-snippet-send {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 5px 8px;
+  border: 1px solid var(--lumen-sep);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.terminal-snippet-send:hover:not(:disabled) {
+  border-color: var(--lumen-blue);
+  background: var(--accent-weak);
+}
+
+.terminal-snippet-send:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.terminal-snippet-send strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.terminal-snippet-send code {
+  font-size: 11px;
+  font-family: var(--lumen-mono);
+  color: var(--lumen-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.terminal-snippet-del {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-muted);
+  cursor: pointer;
+}
+
+.terminal-snippet-del:hover {
+  color: var(--lumen-red);
+  background: rgba(255, 69, 58, 0.12);
+}
+
+.terminal-snippet-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--lumen-sep);
+}
+
+.terminal-snippet-form input {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--lumen-hairline);
+  border-radius: 5px;
+  background: var(--lumen-card);
+  color: var(--lumen-ink);
+  font-size: 12px;
+  outline: none;
+}
+
+.terminal-snippet-form input:focus {
+  border-color: var(--lumen-blue);
+}
+
+/* SFTP Breadcrumbs, Filter & Bookmarks */
+.xftp-pane .path-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.xftp-pane .path-bar .path-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.sftp-breadcrumb-bar {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 2px;
+  padding: 2px 6px;
+  border: 1px solid var(--lumen-hairline);
+  border-radius: 6px;
+  background: var(--lumen-card);
+  cursor: text;
+  scrollbar-width: none;
+}
+
+.sftp-breadcrumb-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.sftp-breadcrumb-seg {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-ink-2);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sftp-breadcrumb-seg:hover {
+  background: var(--accent-weak);
+  color: var(--lumen-blue);
+}
+
+.sftp-breadcrumb-seg.is-last {
+  color: var(--lumen-ink);
+  font-weight: 600;
+}
+
+.sftp-breadcrumb-sep {
+  color: var(--lumen-muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.sftp-breadcrumb-edit {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-muted);
+  cursor: pointer;
+}
+
+.sftp-breadcrumb-edit:hover {
+  color: var(--lumen-blue);
+  background: var(--accent-weak);
+}
+
+.sftp-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 170px;
+  flex: none;
+}
+
+.sftp-filter-icon {
+  position: absolute;
+  left: 8px;
+  color: var(--lumen-muted);
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.sftp-filter-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 24px 0 26px;
+  border: 1px solid var(--lumen-hairline);
+  border-radius: 6px;
+  background: var(--lumen-card);
+  color: var(--lumen-ink);
+  font-size: 12px;
+  outline: none;
+}
+
+.sftp-filter-input:focus {
+  border-color: var(--lumen-blue);
+  box-shadow: var(--ring);
+}
+
+.sftp-filter-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-muted);
+  cursor: pointer;
+}
+
+.sftp-bookmarks-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sftp-bookmarks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sftp-bookmarks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.sftp-bookmark-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sftp-bookmark-jump {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--lumen-sep);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+
+.sftp-bookmark-jump span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sftp-bookmark-jump:hover {
+  border-color: var(--lumen-blue);
+  background: var(--accent-weak);
+}
+
+.sftp-bookmark-del {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumen-muted);
+  cursor: pointer;
+}
+
+.sftp-bookmark-del:hover {
+  color: var(--lumen-red);
+}
+
+.sftp-bookmarks-empty {
+  font-size: 12px;
+  color: var(--lumen-muted);
+  padding: 6px 0;
+}
+
+/* Launcher UX upgrades */
+.profile-group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--lumen-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  text-align: left;
+}
+
+.profile-group-header:hover {
+  color: var(--lumen-ink);
+}
+
+.profile-group-header small {
+  margin-left: auto;
+  font-weight: 500;
+}
+
+.input-with-browse {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.input-with-browse .el-input {
+  flex: 1;
+}
+
+.port-conflict-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--lumen-orange);
+  font-size: 12.5px;
+}
+
+.port-conflict-suggestions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.session-open-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--lumen-sep);
+}
+
+.ssh-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ssh-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.ssh-import-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--lumen-sep);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ssh-import-item:hover {
+  border-color: var(--lumen-blue);
+}
+
+.ssh-import-item.is-exists {
+  opacity: 0.72;
+}
+
+.ssh-import-item-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ssh-import-item-meta small {
+  color: var(--lumen-muted);
+  font-size: 12px;
+}
+
+.ssh-import-empty {
+  padding: 18px 4px;
+  color: var(--lumen-muted);
+  text-align: center;
+  font-size: 13px;
+}

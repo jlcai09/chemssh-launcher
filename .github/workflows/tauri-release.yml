@@ -49,7 +49,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Tauri v2 Windows bundle
-        run: .\frontend\node_modules\.bin\tauri.cmd build
+        run: pnpm --dir frontend exec tauri build
 
       - name: Generate launcher-latest.json
         shell: pwsh

@@ -1,0 +1,288 @@
+/* Dark theme layer for ChemSSH Launcher (Lumen Dark).
+   Activated via `html.dark` / `html[data-theme="dark"]`. */
+
+html.dark,
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --lumen-blue: #2f95ff;
+  --lumen-blue-deep: #58a9ff;
+  --lumen-green: #32c468;
+  --lumen-orange: #fbbf24;
+  --lumen-red: #ff5c52;
+  --lumen-violet: #a78bfa;
+  --lumen-ink: #ebebf0;
+  --lumen-ink-2: #c2c2ca;
+  --lumen-muted: #8e8e98;
+  --lumen-sep: rgba(255, 255, 255, 0.1);
+  --lumen-fill: #27272c;
+  --lumen-card: #1d1d21;
+  --lumen-hairline: rgba(255, 255, 255, 0.12);
+
+  --accent: #2f95ff;
+  --accent-hover: #58a9ff;
+  --accent-weak: rgba(47, 149, 255, 0.18);
+  --selection-bg: rgba(47, 149, 255, 0.34);
+  --row-selected-bg: rgba(47, 149, 255, 0.22);
+  --row-selected-text: #d8ecff;
+  --success: #38c172;
+  --danger: #ff5c52;
+  --text-muted: #8e8e98;
+
+  /* Element Plus dark token overrides */
+  --el-bg-color: #1d1d21;
+  --el-bg-color-page: #151518;
+  --el-bg-color-overlay: #242429;
+  --el-text-color-primary: #ebebf0;
+  --el-text-color-regular: #d4d4dc;
+  --el-text-color-secondary: #9a9aa6;
+  --el-text-color-placeholder: #72727e;
+  --el-border-color: rgba(255, 255, 255, 0.14);
+  --el-border-color-light: rgba(255, 255, 255, 0.1);
+  --el-border-color-lighter: rgba(255, 255, 255, 0.08);
+  --el-border-color-hover: rgba(255, 255, 255, 0.24);
+  --el-fill-color: #2a2a30;
+  --el-fill-color-light: #24242a;
+  --el-fill-color-lighter: #202025;
+  --el-fill-color-blank: #1d1d21;
+  --el-mask-color: rgba(10, 10, 14, 0.72);
+  --el-color-primary: #2f95ff;
+  --el-color-primary-light-3: #2a7ed6;
+  --el-color-primary-light-5: #235c9c;
+  --el-color-primary-light-7: #1d436e;
+  --el-color-primary-light-8: #1a3759;
+  --el-color-primary-light-9: #162b44;
+  --el-color-primary-dark-2: #58a9ff;
+}
+
+html.dark body {
+  background: #151518;
+  color: var(--lumen-ink);
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.38);
+}
+
+/* Shell chrome & tabs */
+html.dark .browser-shell,
+html.dark .browser-pages,
+html.dark .blank-page {
+  background: #151518;
+  color: var(--lumen-ink);
+}
+
+html.dark .browser-chrome {
+  background: #1c1c20;
+  border-bottom-color: var(--lumen-sep);
+}
+
+html.dark .browser-tab {
+  background: #25252b;
+  color: var(--lumen-ink-2);
+  border-color: var(--lumen-sep);
+}
+
+html.dark .browser-tab:hover {
+  background: #2d2d35;
+  color: var(--lumen-ink);
+}
+
+html.dark .browser-tab.active {
+  background: #151518;
+  color: var(--lumen-ink);
+  border-color: rgba(47, 149, 255, 0.45);
+}
+
+/* Main window, sidebars, cards */
+html.dark .lumen-window,
+html.dark .app-shell,
+html.dark .app-main,
+html.dark .launcher-view,
+html.dark .sftp-view,
+html.dark .backend-view,
+html.dark .terminal-view {
+  background: #151518;
+  color: var(--lumen-ink);
+}
+
+html.dark .lumen-titlebar {
+  background: #1c1c20;
+  border-bottom-color: var(--lumen-sep);
+  color: var(--lumen-ink);
+}
+
+html.dark .profile-sidebar,
+html.dark .terminal-sessions,
+html.dark .xftp-pane,
+html.dark .transfer-panel,
+html.dark .lumen-card,
+html.dark .settings-section,
+html.dark .log-panel,
+html.dark .file-tree,
+html.dark .file-list-header,
+html.dark .file-toolbar,
+html.dark .path-bar,
+html.dark .xftp-tabs,
+html.dark .terminal-tabs,
+html.dark .terminal-footer,
+html.dark .terminal-sftp-columns,
+html.dark .terminal-sftp-footer,
+html.dark .sftp-file-status {
+  background-color: #1d1d21;
+  border-color: var(--lumen-sep);
+  color: var(--lumen-ink);
+}
+
+html.dark .terminal-sftp-title,
+html.dark .terminal-sessions-title,
+html.dark .card-h,
+html.dark .panel-header,
+html.dark .logs-title,
+html.dark .launcher-toolbar {
+  background-color: #202026;
+  border-color: var(--lumen-sep);
+  color: var(--lumen-ink);
+}
+
+html.dark .profile-card,
+html.dark .terminal-session,
+html.dark .quick-list button,
+html.dark .cache-entry,
+html.dark .session-metrics > div,
+html.dark .routebar,
+html.dark .route-endpoint,
+html.dark .sidebar-search,
+html.dark .terminal-sftp-path-input,
+html.dark .terminal-sftp-filter-input,
+html.dark .sftp-filter-input,
+html.dark .sftp-breadcrumb-bar {
+  background-color: #24242a;
+  border-color: var(--lumen-sep);
+  color: var(--lumen-ink);
+}
+
+html.dark .profile-card:hover,
+html.dark .terminal-session:hover,
+html.dark .quick-list button:hover,
+html.dark .file-row:hover,
+html.dark .terminal-sftp-entry:hover {
+  background-color: #2c2c34;
+}
+
+html.dark .profile-card.is-active,
+html.dark .terminal-session.is-active,
+html.dark .file-row.is-selected,
+html.dark .terminal-sftp-entry.is-selected {
+  background-color: var(--row-selected-bg);
+  color: var(--row-selected-text);
+}
+
+html.dark .xftp-tab,
+html.dark .terminal-tab {
+  background-color: #25252b;
+  color: var(--lumen-ink-2);
+  border-color: var(--lumen-sep);
+}
+
+html.dark .xftp-tab.active,
+html.dark .terminal-tab.active {
+  background-color: #1d1d21;
+  color: var(--lumen-ink);
+  border-color: rgba(47, 149, 255, 0.5);
+}
+
+html.dark .sftp-context-menu,
+html.dark .terminal-tab-menu,
+html.dark .lumen-command-palette,
+html.dark .upload-conflict-dialog,
+html.dark .terminal-context-menu {
+  background: #232329;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lumen-ink);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+html.dark .sftp-context-menu button,
+html.dark .terminal-tab-menu button,
+html.dark .terminal-context-menu button,
+html.dark .lumen-command-palette-item {
+  color: var(--lumen-ink);
+}
+
+html.dark .sftp-context-menu button:hover:not(:disabled),
+html.dark .terminal-tab-menu button:hover:not(:disabled),
+html.dark .terminal-context-menu button:hover:not(:disabled),
+html.dark .lumen-command-palette-item.is-active {
+  background: rgba(47, 149, 255, 0.22);
+  color: #ffffff;
+}
+
+html.dark .terminal-sftp-entry,
+html.dark .file-row {
+  color: var(--lumen-ink);
+  border-bottom-color: rgba(255, 255, 255, 0.05);
+}
+
+html.dark .terminal-sftp-entry-size,
+html.dark .terminal-sftp-entry-time,
+html.dark .file-size-cell,
+html.dark .file-time-cell,
+html.dark .muted,
+html.dark small {
+  color: var(--lumen-muted);
+}
+
+html.dark .el-input__wrapper,
+html.dark .el-textarea__inner,
+html.dark .el-select__wrapper {
+  background-color: #25252b !important;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14) inset !important;
+  color: var(--lumen-ink) !important;
+}
+
+html.dark .el-input__inner,
+html.dark .el-textarea__inner {
+  color: var(--lumen-ink) !important;
+}
+
+html.dark .el-button--default {
+  background-color: #27272e;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lumen-ink);
+}
+
+html.dark .el-button--default:hover:not(.is-disabled) {
+  background-color: #32323c;
+  border-color: rgba(47, 149, 255, 0.5);
+  color: #ffffff;
+}
+
+html.dark .el-dialog,
+html.dark .el-popover.el-popper,
+html.dark .el-dropdown-menu,
+html.dark .el-select-dropdown,
+html.dark .el-message-box {
+  background-color: #232329 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: var(--lumen-ink) !important;
+}
+
+html.dark .el-segmented {
+  background-color: #26262d;
+  color: var(--lumen-ink-2);
+}
+
+html.dark .el-segmented__item-selected {
+  background-color: #353540;
+}
+
+html.dark code,
+html.dark kbd {
+  background: #282830;
+  color: #dce6f5;
+  border-color: rgba(255, 255, 255, 0.14);
+}

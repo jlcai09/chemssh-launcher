@@ -117,11 +117,8 @@ Profile 保存在本机，分为远程 profile 和本地 profile。保存后的�
 默认远程 `Start Command` 假设服务器有 `bash`、项目 `.venv` 和可用的 `chemssh` 命令：
 
 ```bash
-source .venv/bin/activate
 unset PS1
-export CONDA_CHANGEPS1=false
-export VIRTUAL_ENV_DISABLE_PROMPT=1
-chemssh --config config.yaml
+.venv/bin/chemssh --config config.yaml
 ```
 
 Launcher 会检查启动命令的**最后一行**：如果该行还没有 `--host` 或 `--port`，就把参数追加到该行：

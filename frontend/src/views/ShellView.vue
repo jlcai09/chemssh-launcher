@@ -14,6 +14,9 @@
         <form class="address-form" @submit.prevent="navigateActive(address)">
           <el-input v-model="address" :placeholder="t('shell.addressPlaceholder')" />
         </form>
+        <el-tooltip :content="t('app.commandPalette') + ' (Ctrl+Shift+P)'" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Search" circle @click="openShellPalette" />
+        </el-tooltip>
         <el-tooltip :content="t('shell.downloads')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Download" circle @click="openDownloadsPanel" />
         </el-tooltip>
@@ -62,7 +65,7 @@
             <el-button :icon="Operation" @click="navigateTab(tab.id, '/launcher-logs')">{{ t('app.backend') }}</el-button>
           </div>
         </div>
-        <iframe v-else :ref="el => setTabFrame(tab.id, el)" :src="tab.url" :title="tabLabel(tab)" @load="syncLoadedURL(tab.id)" />
+        <iframe v-else :ref="el => setTabFrame(tab.id, el)" :allow="iframeAllowForURL(tab.url)" :src="tab.url" :title="tabLabel(tab)" @load="syncLoadedURL(tab.id)" />
       </section>
     </main>
 
@@ -110,15 +113,63 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <Teleport to="body">
+      <div v-if="paletteOpen" class="lumen-command-palette-backdrop" @mousedown.self="closeShellPalette">
+        <div class="lumen-command-palette" role="dialog" aria-modal="true" :aria-label="t('palette.title')">
+          <div class="lumen-command-palette-search">
+            <el-icon><Search /></el-icon>
+            <input
+              ref="paletteInput"
+              v-model="paletteQuery"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              :placeholder="t('palette.placeholder')"
+              @keydown="handlePaletteKeydown"
+            />
+            <kbd>Esc</kbd>
+          </div>
+          <div v-if="filteredPaletteCommands.length" class="lumen-command-palette-list" role="listbox">
+            <template v-for="(command, index) in filteredPaletteCommands" :key="command.id">
+              <div
+                v-if="index === 0 || filteredPaletteCommands[index - 1].group !== command.group"
+                class="lumen-command-palette-group-label"
+              >
+                {{ t(command.group === 'navigate' ? 'palette.groupNavigate' : 'palette.groupActions') }}
+              </div>
+              <button
+                type="button"
+                role="option"
+                class="lumen-command-palette-item"
+                :class="{ 'is-active': index === paletteIndex }"
+                :aria-selected="index === paletteIndex"
+                @mousemove="paletteIndex = index"
+                @click="runShellPaletteCommand(command)"
+              >
+                <span class="lumen-command-palette-icon"><el-icon><component :is="command.icon" /></el-icon></span>
+                <span class="lumen-command-palette-label">{{ t(command.labelKey) }}</span>
+                <span v-if="command.hint" class="lumen-command-palette-hint">{{ command.hint }}</span>
+              </button>
+            </template>
+          </div>
+          <div v-else class="lumen-command-palette-empty">{{ t('palette.noResults') }}</div>
+          <div class="lumen-command-palette-footer">{{ t('palette.navigateHint') }}</div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ArrowLeft, ArrowRight, Close, Download, FolderOpened, Monitor, Operation, Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue'
+import { ElMessage } from 'element-plus'
+import { ArrowLeft, ArrowRight, Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { api, formatBytes, postJSON } from '../api'
+import { iframeAllowForURL } from '../shellPermissions'
 import { isTauriRuntime } from '../tauriBridge'
 import { t } from '../i18n'
+import { cycleThemePreference } from '../theme'
 
 type PageTitleKey = 'app.launcher' | 'app.terminal' | 'app.sftp' | 'app.backend' | 'shell.blankTitle'
 
@@ -348,11 +399,36 @@ function createTab(title: string, url: string, pinned = false, focus = true) {
   return tab.id
 }
 
+function chemsshProfileIDOf(url: string) {
+  if (!url || url === 'about:blank') return ''
+  try {
+    const parsed = new URL(url, window.location.origin)
+    const isLocal =
+      parsed.origin === window.location.origin ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost'
+    if (!isLocal) return ''
+    const parts = parsed.pathname.split('/').filter(Boolean)
+    const isChemssh =
+      (parsed.origin === window.location.origin && parsed.pathname === '/chemssh-wait') ||
+      parts[0] === 'chemssh' ||
+      parts[1] === 'chemssh'
+    if (!isChemssh) return ''
+    return parsed.searchParams.get('profile_id')?.trim() || ''
+  } catch {
+    return ''
+  }
+}
+
 function activate(id: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
   activeID.value = id
   address.value = tab.url === 'about:blank' ? '' : tab.url
+  const profileID = chemsshProfileIDOf(tab.url)
+  if (profileID) {
+    void postJSON('/api/session/activate', { profile_id: profileID }).catch(() => {})
+  }
 }
 
 function closeTab(id: string) {
@@ -794,6 +870,7 @@ async function startLauncherUpdate() {
 }
 
 function handleWindowMessage(event: MessageEvent) {
+  if (event.origin !== window.location.origin) return
   const data = event.data || {}
   if (data.type === 'chemssh-sftp:ready' || data.type === 'chemssh-terminal:ready') {
     markTabReady(event.source as Window | null)
@@ -819,13 +896,229 @@ function handleWindowMessage(event: MessageEvent) {
   if (data.type === 'chemssh-launcher:focus-launcher') focusLauncherTab()
   if (data.type === 'chemssh-launcher:close-downloads') closeDownloadsPanel()
   if (data.type === 'chemssh-launcher:suppress-auto-open') suppressAutoOpenUntil = Date.now() + 10000
+  if (data.type === 'chemssh-launcher:open-session-url' && data.url) {
+    openSessionTab(String(data.name || 'ChemSSH'), String(data.url), String(data.url), String(data.profile_id || ''))
+  }
+  if (data.type === 'chemssh-shell:open-palette') openShellPalette()
+  if (data.type === 'chemssh-shell:focus-route' && data.path) focusShellRoute(String(data.path))
+  if (data.type === 'chemssh-shell:cycle-tab') cycleShellTab(Number(data.delta) < 0 ? -1 : 1)
+  if (data.type === 'chemssh-shell:select-tab-index') selectShellTabIndex(Number(data.index))
+  if (data.type === 'chemssh-shell:close-active-tab') closeActiveShellTab()
 }
+
+interface ShellPaletteCommand {
+  id: string
+  labelKey: Parameters<typeof t>[0]
+  group: 'navigate' | 'actions'
+  hint?: string
+  icon: Component
+  run: () => void
+}
+
+const SHELL_TABS_KEY = 'chemssh-launcher.shell-tabs'
+const RESTORABLE_SHELL_PATHS = new Set(['/terminal', '/sftp', '/launcher-logs'])
+const SHELL_VIEW_SHORTCUTS: Record<string, string> = {
+  Digit1: '/',
+  Digit2: '/terminal',
+  Digit3: '/sftp',
+  Digit4: '/launcher-logs',
+}
+
+const paletteOpen = ref(false)
+const paletteQuery = ref('')
+const paletteIndex = ref(0)
+const paletteInput = ref<HTMLInputElement | null>(null)
+
+const shellPaletteCommands = computed<ShellPaletteCommand[]>(() => [
+  { id: 'launcher', labelKey: 'palette.openLauncher', group: 'navigate', hint: 'Ctrl+Shift+1', icon: House, run: () => focusShellRoute('/') },
+  { id: 'terminal', labelKey: 'palette.openTerminal', group: 'navigate', hint: 'Ctrl+Shift+2', icon: Connection, run: () => focusShellRoute('/terminal') },
+  { id: 'sftp', labelKey: 'palette.openSftp', group: 'navigate', hint: 'Ctrl+Shift+3', icon: FolderOpened, run: () => focusShellRoute('/sftp') },
+  { id: 'backend', labelKey: 'palette.openBackend', group: 'navigate', hint: 'Ctrl+Shift+4', icon: Setting, run: () => focusShellRoute('/launcher-logs') },
+  { id: 'toggle-theme', labelKey: 'palette.toggleTheme', group: 'actions', icon: Setting, run: () => { void cycleThemePreference() } },
+  { id: 'open-config-dir', labelKey: 'palette.openConfigDir', group: 'actions', icon: Folder, run: () => { void openShellConfigDir() } },
+])
+
+const filteredPaletteCommands = computed(() => {
+  const query = paletteQuery.value.trim().toLowerCase()
+  if (!query) return shellPaletteCommands.value
+  return shellPaletteCommands.value.filter(command =>
+    t(command.labelKey).toLowerCase().includes(query) ||
+    command.id.includes(query) ||
+    (command.hint || '').toLowerCase().includes(query)
+  )
+})
+
+watch(paletteQuery, () => {
+  paletteIndex.value = 0
+})
+
+function openShellPalette() {
+  paletteOpen.value = true
+  paletteQuery.value = ''
+  paletteIndex.value = 0
+  void nextTick(() => paletteInput.value?.focus())
+}
+
+function closeShellPalette() {
+  paletteOpen.value = false
+}
+
+function runShellPaletteCommand(command: ShellPaletteCommand) {
+  closeShellPalette()
+  command.run()
+}
+
+async function openShellConfigDir() {
+  try {
+    await postJSON('/api/backend/open-config-dir', {})
+    ElMessage.success(t('palette.openConfigDirDone'))
+  } catch (error) {
+    ElMessage.error((error as Error)?.message || t('palette.openConfigDirFailed'))
+  }
+}
+
+function handlePaletteKeydown(event: KeyboardEvent) {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    const count = filteredPaletteCommands.value.length
+    if (count) paletteIndex.value = (paletteIndex.value + 1) % count
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    const count = filteredPaletteCommands.value.length
+    if (count) paletteIndex.value = (paletteIndex.value - 1 + count) % count
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    const command = filteredPaletteCommands.value[paletteIndex.value]
+    if (command) runShellPaletteCommand(command)
+    return
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeShellPalette()
+  }
+}
+
+function focusShellRoute(path: string) {
+  if (path === '/') {
+    focusLauncherTab()
+    return
+  }
+  openOrFocus('', path)
+}
+
+function cycleShellTab(delta: number) {
+  const list = orderedTabs.value
+  if (list.length <= 1) return
+  const idx = list.findIndex(item => item.id === activeID.value)
+  const next = list[(Math.max(0, idx) + delta + list.length) % list.length]
+  if (next) activate(next.id)
+}
+
+function selectShellTabIndex(index: number) {
+  const target = orderedTabs.value[index]
+  if (target) activate(target.id)
+}
+
+function closeActiveShellTab() {
+  const tab = activeTab.value
+  if (tab && !tab.pinned) closeTab(tab.id)
+}
+
+function handleShellShortcut(event: KeyboardEvent) {
+  const mod = event.ctrlKey || event.metaKey
+  if (paletteOpen.value) {
+    if (event.key === 'Escape' || (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p')) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeShellPalette()
+    }
+    return
+  }
+  if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p') {
+    event.preventDefault()
+    event.stopPropagation()
+    openShellPalette()
+    return
+  }
+  if (mod && event.shiftKey && !event.altKey) {
+    const path = SHELL_VIEW_SHORTCUTS[event.code]
+    if (path) {
+      event.preventDefault()
+      event.stopPropagation()
+      focusShellRoute(path)
+      return
+    }
+    if (event.key.toLowerCase() === 'w') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeActiveShellTab()
+      return
+    }
+  }
+  if (event.altKey && !mod && !event.shiftKey && /^Digit[1-9]$/.test(event.code)) {
+    event.preventDefault()
+    event.stopPropagation()
+    selectShellTabIndex(Number(event.code.slice(5)) - 1)
+    return
+  }
+  if (event.ctrlKey && !event.altKey && event.key === 'Tab') {
+    event.preventDefault()
+    event.stopPropagation()
+    cycleShellTab(event.shiftKey ? -1 : 1)
+  }
+}
+
+function persistWorkspaceTabs() {
+  try {
+    const paths: string[] = []
+    for (const tab of orderedTabs.value) {
+      if (tab.pinned) continue
+      try {
+        const parsed = new URL(tab.url, window.location.origin)
+        if (parsed.origin === window.location.origin && RESTORABLE_SHELL_PATHS.has(parsed.pathname)) {
+          if (!paths.includes(parsed.pathname)) paths.push(parsed.pathname)
+        }
+      } catch {
+        // skip invalid URLs
+      }
+    }
+    localStorage.setItem(SHELL_TABS_KEY, JSON.stringify(paths))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function restoreWorkspaceTabs() {
+  try {
+    const raw = localStorage.getItem(SHELL_TABS_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return
+    for (const item of parsed) {
+      if (typeof item === 'string' && RESTORABLE_SHELL_PATHS.has(item)) {
+        createTab('', item, false, false)
+      }
+    }
+  } catch {
+    // ignore corrupt stored tabs
+  }
+}
+
+watch(() => tabs.map(t => t.url).join('|') + '::' + tabOrder.value.join(','), () => {
+  persistWorkspaceTabs()
+})
 
 onMounted(() => {
   createTab('', '/', true, true)
+  restoreWorkspaceTabs()
   pollSession()
   pollTimer = window.setInterval(pollSession, 1500)
   window.addEventListener('message', handleWindowMessage)
+  window.addEventListener('keydown', handleShellShortcut, true)
   if (isTauriRuntime()) {
     updateStartupTimer = window.setTimeout(() => {
       updateStartupTimer = null
@@ -846,6 +1139,7 @@ onBeforeUnmount(() => {
     pollTimer = undefined
   }
   window.removeEventListener('message', handleWindowMessage)
+  window.removeEventListener('keydown', handleShellShortcut, true)
   reloadTimers.forEach(timer => window.clearTimeout(timer))
   reloadTimers.clear()
 })

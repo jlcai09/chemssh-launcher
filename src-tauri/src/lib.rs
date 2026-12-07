@@ -5,15 +5,116 @@ pub mod commands;
 pub mod state;
 pub mod terminal_ws;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use core_config::{load_ui_settings_file, save_ui_settings_file, WindowBounds};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
 use url::Url;
 
 use crate::commands::WindowRevealState;
 use crate::state::AppState;
+
+struct TrayAvailableState(AtomicBool);
+
+fn save_window_bounds_snapshot(window: &tauri::Window) {
+    let state = window.state::<AppState>();
+    let Ok(mut settings) = load_ui_settings_file(&state.settings_path) else {
+        return;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    if maximized {
+        if let Some(ref mut prev) = settings.window_bounds {
+            prev.maximized = true;
+        } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            settings.window_bounds = Some(WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: true,
+            });
+        }
+    } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+        if size.width >= 480 && size.height >= 360 {
+            settings.window_bounds = Some(WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+    }
+    let _ = save_ui_settings_file(&state.settings_path, &settings);
+}
+
+fn restore_window_bounds(window: &tauri::WebviewWindow, bounds: &WindowBounds) {
+    if bounds.width >= 480 && bounds.height >= 360 && bounds.width <= 7680 && bounds.height <= 4320
+    {
+        let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
+        if bounds.x > -4000 && bounds.x < 16000 && bounds.y > -4000 && bounds.y < 16000 {
+            let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+        }
+    }
+    if bounds.maximized {
+        let _ = window.maximize();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> bool {
+    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "Show ChemSSH Launcher", true, None::<&str>) else {
+        return false;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>) else {
+        return false;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
+        return false;
+    };
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("ChemSSH Launcher")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            "tray_quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(window) = tray.app_handle().get_webview_window("main") {
+                    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                        let _ = window.set_focus();
+                    } else {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app).is_ok()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -25,6 +126,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .manage(reveal_state)
+        .manage(TrayAvailableState(AtomicBool::new(false)))
         .register_uri_scheme_protocol("fileicon", |ctx, request| {
             if request.method() == tauri::http::Method::OPTIONS {
                 return tauri::http::Response::builder()
@@ -83,6 +185,31 @@ pub fn run() {
                 chemssh_proxy::spawn_proxy_server(listener, Arc::new(proxy_state));
             }
 
+            // Build configured windows manually with `enable_clipboard_access()` so
+            // WebView2 (Windows) auto-grants `clipboard-read` without prompting on
+            // every random loopback proxy port and WebKitGTK (Linux) allows
+            // `navigator.clipboard` inside embedded ChemSSH iframes.
+            let saved_bounds = load_ui_settings_file(&app.state::<AppState>().settings_path)
+                .ok()
+                .and_then(|s| s.window_bounds);
+            for window_config in app.config().app.windows.iter() {
+                if app.get_webview_window(&window_config.label).is_none() {
+                    let built = tauri::WebviewWindowBuilder::from_config(app.handle(), window_config)?
+                        .enable_clipboard_access()
+                        .build()?;
+                    if window_config.label == "main" {
+                        if let Some(ref bounds) = saved_bounds {
+                            restore_window_bounds(&built, bounds);
+                        }
+                    }
+                }
+            }
+
+            let tray_ok = setup_system_tray(app);
+            app.state::<TrayAvailableState>()
+                .0
+                .store(tray_ok, Ordering::SeqCst);
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -95,22 +222,49 @@ pub fn run() {
             });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                if window.label() == "main" && window.is_visible().unwrap_or(false) {
+                    save_window_bounds_snapshot(window);
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    save_window_bounds_snapshot(window);
+                }
                 let state = window.state::<AppState>();
+                let settings = load_ui_settings_file(&state.settings_path).unwrap_or_default();
+                let tray_available = window
+                    .state::<TrayAvailableState>()
+                    .0
+                    .load(Ordering::SeqCst);
+                if settings.close_to_tray && tray_available {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 let active_transfers = state.transfers.active_count();
                 let active_drags = state.drag_jobs.active_count();
-                if active_transfers > 0 || active_drags > 0 {
+                let active_sessions = state.sessions.active_count();
+                let active_terminals = state.terminals.active_count();
+                let should_confirm = active_transfers > 0
+                    || active_drags > 0
+                    || (settings.confirm_close_active
+                        && (active_sessions > 0 || active_terminals > 0));
+                if should_confirm {
                     api.prevent_close();
                     let _ = window.emit(
                         "app://close-requested",
                         commands::dragout::ActiveWorkSummary {
                             active_transfers,
                             active_drag_jobs: active_drags,
+                            active_sessions,
+                            active_terminals,
                         },
                     );
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
@@ -124,6 +278,8 @@ pub fn run() {
             commands::profiles::duplicate_profile,
             commands::profiles::profile_defaults,
             commands::profiles::check_local_port,
+            commands::profiles::list_ssh_config_candidates,
+            commands::profiles::import_ssh_config_candidates,
             commands::backend::get_version,
             commands::backend::get_ui_settings,
             commands::backend::save_ui_settings,
@@ -132,6 +288,7 @@ pub fn run() {
             commands::backend::open_config_dir,
             commands::backend::open_downloads_panel,
             commands::backend::close_downloads_panel,
+            commands::backend::pick_local_file,
             commands::backend::open_sftp_cache_dir,
             commands::backend::clear_cache,
             commands::backend::export_profiles,

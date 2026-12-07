@@ -117,11 +117,8 @@ Download order: the server downloads from GitHub directly (through the local net
 The default remote start command assumes the server has `bash`, a project `.venv`, and a `chemssh` command available:
 
 ```bash
-source .venv/bin/activate
 unset PS1
-export CONDA_CHANGEPS1=false
-export VIRTUAL_ENV_DISABLE_PROMPT=1
-chemssh --config config.yaml
+.venv/bin/chemssh --config config.yaml
 ```
 
 The launcher checks the **last line** of the start command and appends the flags to that line when it does not already contain `--host` or `--port`:

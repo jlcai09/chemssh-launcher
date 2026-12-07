@@ -17,6 +17,8 @@ export interface TauriTerminalEvent {
 export interface ActiveWorkSummary {
   active_transfers: number
   active_drag_jobs: number
+  active_sessions?: number
+  active_terminals?: number
 }
 
 export interface ParsedTauriInvokeError {
@@ -657,6 +659,39 @@ export function resolveTauriCommand(
     return {
       command: 'duplicate_profile',
       args: { idOrName: body.id ?? body.name ?? '', newName: body.name ?? null },
+    }
+  }
+  if (pathname === '/api/profiles/ssh-config-candidates' && verb === 'GET') {
+    return { command: 'list_ssh_config_candidates' }
+  }
+  if (pathname === '/api/profiles/ssh-config-import' && verb === 'POST') {
+    return {
+      command: 'import_ssh_config_candidates',
+      args: {
+        request: {
+          candidates: Array.isArray(body.candidates) ? body.candidates : [],
+          group: typeof body.group === 'string' ? body.group : '',
+        },
+      },
+    }
+  }
+  if (pathname === '/api/port-check' && verb === 'POST') {
+    return {
+      command: 'check_local_port',
+      args: {
+        host: String(body.host ?? '127.0.0.1'),
+        port: Number(body.port ?? 0),
+        suggestCount: typeof body.suggest_count === 'number' ? body.suggest_count : 5,
+      },
+    }
+  }
+  if (pathname === '/api/backend/pick-file' && verb === 'POST') {
+    return {
+      command: 'pick_local_file',
+      args: {
+        title: typeof body.title === 'string' ? body.title : null,
+        defaultDir: typeof body.default_dir === 'string' ? body.default_dir : null,
+      },
     }
   }
   if (pathname.startsWith('/api/profiles/')) {

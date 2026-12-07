@@ -1,4 +1,4 @@
-name: Tauri v2 CI (0.4.0)
+name: Tauri v2 CI (0.4.1)
 
 on:
   push:
@@ -58,11 +58,11 @@ jobs:
       - name: Rust workspace tests (including Windows OLE)
         run: cargo test --workspace
       - name: Build Tauri v2 Windows bundle
-        run: .\frontend\node_modules\.bin\tauri.cmd build
+        run: pnpm --dir frontend exec tauri build
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chemssh-launcher-0.4.0-windows-x64
+          name: chemssh-launcher-0.4.1-windows-x64
           retention-days: 14
           if-no-files-found: error
           path: |

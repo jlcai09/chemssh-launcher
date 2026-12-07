@@ -417,6 +417,8 @@ impl ChemSshBridgeManager {
                 Action::Reuse(sid) => return Ok(sid),
                 Action::Wait(flight) => {
                     let notified = flight.done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if let Some(res) = flight.outcome.lock().await.clone() {
                         return res;
                     }

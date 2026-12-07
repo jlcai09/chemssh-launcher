@@ -12,6 +12,7 @@
       <div class="sidebar-label">
         <span>{{ t('launcher.servers') }}</span>
         <div class="sidebar-label-actions">
+          <button v-if="tauriMode" type="button" :title="t('launcher.importSshConfig')" :aria-label="t('launcher.importSshConfig')" @click="openSshConfigImport"><el-icon><Upload /></el-icon></button>
           <button type="button" :title="t('launcher.refresh')" :aria-label="t('launcher.refresh')" @click="loadProfiles"><el-icon><Refresh /></el-icon></button>
           <button type="button" :title="t('launcher.newProfile')" :aria-label="t('launcher.newProfile')" @click="newProfile"><el-icon><Plus /></el-icon></button>
         </div>
@@ -35,33 +36,47 @@
           </span>
           <span class="state-dot" />
         </button>
-        <button
-          v-for="profile in filteredProfiles"
-          :key="profile.id"
-          class="profile-card"
-          :class="{
-            'is-active': current.id === profile.id,
-            'is-dragging': draggingProfileID === profile.id,
-            'is-drop-before': profileDropTarget.id === profile.id && profileDropTarget.position === 'before',
-            'is-drop-after': profileDropTarget.id === profile.id && profileDropTarget.position === 'after'
-          }"
-          type="button"
-          draggable="true"
-          @click="selectProfile(profile)"
-          @contextmenu.prevent.stop="openProfileMenu(profile, $event)"
-          @dragstart="startProfileDrag(profile, $event)"
-          @dragover="handleProfileDragOver(profile, $event)"
-          @dragleave="handleProfileDragLeave(profile, $event)"
-          @drop.prevent.stop="dropProfile(profile)"
-          @dragend="finishProfileDrag"
-        >
-          <span class="profile-glyph" :class="`tone-${profileTone(profile)}`">{{ profileInitials(profile) }}</span>
-          <span class="profile-meta">
-            <strong>{{ profile.name || t('launcher.unnamed') }}</strong>
-            <small>{{ profileSummary(profile) }}</small>
-          </span>
-          <span class="state-dot" :class="{ running: runningProfileIds.has(profile.id) }" />
-        </button>
+        <template v-for="group in groupedProfiles" :key="group.key">
+          <button
+            v-if="hasProfileGroups"
+            type="button"
+            class="profile-group-header"
+            @click="toggleProfileGroup(group.key)"
+          >
+            <el-icon><ArrowRight v-if="collapsedGroups.has(group.key)" /><ArrowDown v-else /></el-icon>
+            <span>{{ group.label }}</span>
+            <small>{{ group.items.length }}</small>
+          </button>
+          <template v-if="!hasProfileGroups || !collapsedGroups.has(group.key)">
+            <button
+              v-for="profile in group.items"
+              :key="profile.id"
+              class="profile-card"
+              :class="{
+                'is-active': current.id === profile.id,
+                'is-dragging': draggingProfileID === profile.id,
+                'is-drop-before': profileDropTarget.id === profile.id && profileDropTarget.position === 'before',
+                'is-drop-after': profileDropTarget.id === profile.id && profileDropTarget.position === 'after'
+              }"
+              type="button"
+              draggable="true"
+              @click="selectProfile(profile)"
+              @contextmenu.prevent.stop="openProfileMenu(profile, $event)"
+              @dragstart="startProfileDrag(profile, $event)"
+              @dragover="handleProfileDragOver(profile, $event)"
+              @dragleave="handleProfileDragLeave(profile, $event)"
+              @drop.prevent.stop="dropProfile(profile)"
+              @dragend="finishProfileDrag"
+            >
+              <span class="profile-glyph" :class="`tone-${profileTone(profile)}`">{{ profileInitials(profile) }}</span>
+              <span class="profile-meta">
+                <strong>{{ profile.name || t('launcher.unnamed') }}</strong>
+                <small>{{ profileSummary(profile) }}</small>
+              </span>
+              <span class="state-dot" :class="{ running: runningProfileIds.has(profile.id) }" />
+            </button>
+          </template>
+        </template>
         <p v-if="!profiles.length" class="empty">{{ t('launcher.emptyProfiles') }}</p>
         <p v-else-if="!filteredProfiles.length && !draftOpen" class="empty">{{ t('launcher.noMatchingProfiles') }}</p>
       </div>
@@ -126,6 +141,7 @@
                 </el-select>
               </el-form-item>
               <el-form-item :label="t('launcher.name')"><el-input v-model="current.name" :placeholder="t('launcher.placeholder.name')" /></el-form-item>
+              <el-form-item :label="t('launcher.group')"><el-input v-model="current.group" :placeholder="t('launcher.groupPlaceholder')" /></el-form-item>
               <el-form-item v-if="!isLocalProfile" :label="t('launcher.sshHost')"><el-input v-model="current.ssh_host" :placeholder="t('launcher.placeholder.sshHost')" /></el-form-item>
               <el-form-item v-if="!isLocalProfile" :label="t('launcher.sshPort')"><el-input-number v-model="current.ssh_port" :min="1" :max="65535" /></el-form-item>
               <el-form-item v-if="!isLocalProfile" :label="t('launcher.sshUser')"><el-input v-model="current.ssh_user" :placeholder="t('launcher.placeholder.sshUser')" /></el-form-item>
@@ -136,7 +152,10 @@
                 </el-select>
               </el-form-item>
               <el-form-item v-if="!isLocalProfile && current.auth_method === 'private_key'" :label="t('launcher.authPrivateKey')">
-                <el-input v-model="current.private_key_path" :placeholder="t('launcher.placeholder.privateKeyPath')" />
+                <div class="input-with-browse">
+                  <el-input v-model="current.private_key_path" :placeholder="t('launcher.placeholder.privateKeyPath')" />
+                  <el-button v-if="tauriMode" @click="browsePrivateKey">{{ t('launcher.browse') }}</el-button>
+                </div>
               </el-form-item>
             </div>
           </section>
@@ -179,6 +198,20 @@
               <el-icon><WarningFilled /></el-icon>
               <span>{{ localBindWarning }}</span>
             </p>
+            <div v-if="portConflict && !portConflict.available && !currentStatus?.running" class="port-conflict-banner">
+              <el-icon><WarningFilled /></el-icon>
+              <span>{{ t('launcher.portOccupied', { port: portConflict.port }) }}</span>
+              <div v-if="portConflict.suggested_ports.length" class="port-conflict-suggestions">
+                <el-button
+                  v-for="p in portConflict.suggested_ports.slice(0, 3)"
+                  :key="p"
+                  size="small"
+                  @click="applySuggestedPort(p)"
+                >
+                  {{ t('launcher.usePort', { port: p }) }}
+                </el-button>
+              </div>
+            </div>
             <el-checkbox v-model="current.open_browser">{{ t('launcher.openBrowser') }}</el-checkbox>
           </section>
 
@@ -202,7 +235,12 @@
             </div>
             <div v-if="current.x11.enabled" class="form-grid">
               <el-form-item :label="t('launcher.x11Display')"><el-input v-model="current.x11.display" placeholder="127.0.0.1:0" /></el-form-item>
-              <el-form-item :label="t('launcher.x11XAuthority')"><el-input v-model="current.x11.xauthority" :placeholder="t('launcher.x11XAuthorityHint')" /></el-form-item>
+              <el-form-item :label="t('launcher.x11XAuthority')">
+                <div class="input-with-browse">
+                  <el-input v-model="current.x11.xauthority" :placeholder="t('launcher.x11XAuthorityHint')" />
+                  <el-button v-if="tauriMode" @click="browseXAuthority">{{ t('launcher.browse') }}</el-button>
+                </div>
+              </el-form-item>
             </div>
             <p class="field-hint">{{ t('launcher.x11Hint') }}</p>
             <p v-if="current.x11.enabled" class="field-hint">{{ t('launcher.x11ManualHint') }}</p>
@@ -318,6 +356,15 @@
               <div><small>{{ t('launcher.remoteAddress') }}</small><b :title="remoteAddress">{{ remoteAddress }}</b></div>
               <div><small>{{ t('launcher.healthCheck') }}</small><b class="is-ok">{{ t('launcher.healthAuto') }}</b></div>
             </div>
+
+            <div v-if="currentPhase === 'ready' || currentStatus?.forwarding" class="session-open-bar">
+              <el-button type="primary" size="small" :icon="Link" @click="openRunningSessionPage">
+                {{ t('launcher.openPage') }}
+              </el-button>
+              <el-button size="small" :icon="DocumentCopy" @click="copyRunningSessionUrl">
+                {{ t('launcher.copyUrl') }}
+              </el-button>
+            </div>
           </section>
 
           <section class="lumen-card logs-card">
@@ -405,12 +452,65 @@
         :style="{ left: `${profileMenu.x}px`, top: `${profileMenu.y}px` }"
         role="menu"
       >
+        <button type="button" role="menuitem" @click="startMenuProfile">{{ t('launcher.start') }}</button>
+        <button type="button" role="menuitem" :disabled="!menuProfileRunning" @click="stopMenuProfileForwarding">{{ t('launcher.stopForwarding') }}</button>
+        <button type="button" role="menuitem" :disabled="menuProfileIsLocal" @click="openMenuProfileTerminal">{{ t('launcher.terminalShort') }}</button>
+        <button type="button" role="menuitem" :disabled="menuProfileIsLocal" @click="openMenuProfileInSftp">{{ t('launcher.openSftp') }}</button>
+        <span class="sftp-context-separator" />
         <button type="button" role="menuitem" @click="duplicateProfileFromMenu">{{ t('launcher.duplicateProfile') }}</button>
         <button type="button" role="menuitem" class="is-danger" @click="deleteProfileFromMenu">{{ t('launcher.actions.delete') }}</button>
-        <span class="sftp-context-separator" />
-        <button type="button" role="menuitem" :disabled="menuProfileIsLocal" @click="openMenuProfileInSftp">{{ t('launcher.openSftp') }}</button>
       </div>
     </Teleport>
+
+    <el-dialog
+      v-model="sshImportDialog.visible"
+      :title="t('launcher.importSshConfigTitle')"
+      width="560px"
+      align-center
+    >
+      <div v-if="sshImportDialog.loading" class="ssh-import-empty">…</div>
+      <div v-else-if="!sshImportDialog.exists" class="ssh-import-empty">
+        {{ t('launcher.importSshConfigNotFound', { path: sshImportDialog.path || '~/.ssh/config' }) }}
+      </div>
+      <div v-else-if="!sshImportDialog.candidates.length" class="ssh-import-empty">
+        {{ t('launcher.importSshConfigEmpty', { path: sshImportDialog.path }) }}
+      </div>
+      <div v-else class="ssh-import-body">
+        <div class="ssh-import-group-row">
+          <el-input v-model="sshImportDialog.group" :placeholder="t('launcher.importSshConfigGroup')" />
+        </div>
+        <div class="ssh-import-list">
+          <label
+            v-for="cand in sshImportDialog.candidates"
+            :key="cand.name"
+            class="ssh-import-item"
+            :class="{ 'is-exists': cand.already_exists }"
+          >
+            <input
+              type="checkbox"
+              :checked="sshImportDialog.selected.has(cand.name)"
+              @change="toggleSshCandidate(cand.name)"
+            />
+            <span class="ssh-import-item-meta">
+              <strong>{{ cand.name }}</strong>
+              <small>{{ cand.ssh_user ? `${cand.ssh_user}@` : '' }}{{ cand.ssh_host }}:{{ cand.ssh_port }}</small>
+            </span>
+            <el-tag v-if="cand.already_exists" size="small" type="info">{{ t('launcher.alreadyExists') }}</el-tag>
+          </label>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="sshImportDialog.visible = false">{{ t('launcher.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="sshImportDialog.importing"
+          :disabled="sshImportDialog.selected.size === 0"
+          @click="confirmSshConfigImport"
+        >
+          {{ t('launcher.importSelected', { count: sshImportDialog.selected.size }) }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog
       v-model="discardDialog.visible"
@@ -436,7 +536,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowRight, CaretRight, Check, Clock, Close, CloseBold, Connection, Cpu, Delete, DocumentCopy, Download, FolderOpened, Lock, Monitor, MoreFilled, Plus, Refresh, Search, Setting, SwitchButton, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, CaretRight, Check, Clock, Close, CloseBold, Connection, Cpu, Delete, DocumentCopy, Download, FolderOpened, Link, Lock, Monitor, MoreFilled, Plus, Refresh, Search, Setting, SwitchButton, Upload, WarningFilled } from '@element-plus/icons-vue'
 import { api, defaultX11Config, postJSON, putJSON, type LocalProxy, type Profile } from '../api'
 import { isTauriRuntime, subscribeTauriSessionLogs } from '../tauriBridge'
 import { createAutoScroll } from '../autoScroll'
@@ -457,11 +557,60 @@ interface LocalProxyStatus {
 
 interface SessionStatus {
   running: boolean
+  forwarding?: boolean
+  url?: string
   open_seq?: number
   phase: SessionPhase
   last_failure?: { message: string; at: string } | null
   local_proxy?: LocalProxyStatus
 }
+
+interface PortCheckResult {
+  host: string
+  port: number
+  available: boolean
+  suggested_ports: number[]
+}
+
+interface SshConfigCandidate {
+  name: string
+  ssh_host: string
+  ssh_port: number
+  ssh_user: string
+  auth_method: string
+  private_key_path: string
+  already_exists: boolean
+}
+
+const tauriMode = isTauriRuntime()
+const COLLAPSED_GROUPS_KEY = 'chemssh-launcher.collapsed-groups'
+function loadCollapsedGroups(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY)
+    if (raw) {
+      const arr = JSON.parse(raw)
+      if (Array.isArray(arr)) return new Set(arr.map(String))
+    }
+  } catch {
+    // ignore
+  }
+  return new Set()
+}
+const collapsedGroups = ref<Set<string>>(loadCollapsedGroups())
+const portConflict = ref<PortCheckResult | null>(null)
+let portCheckTimer: number | null = null
+let portCheckSeq = 0
+
+const sshImportDialog = reactive({
+  visible: false,
+  loading: false,
+  importing: false,
+  exists: false,
+  path: '',
+  group: '',
+  candidates: [] as SshConfigCandidate[],
+  selected: new Set<string>(),
+})
 
 const defaults = ref<Profile | null>(null)
 const profiles = ref<Profile[]>([])
@@ -495,6 +644,7 @@ const securityTokenAction = ref<'keep' | 'replace' | 'clear'>('keep')
 const isLocalProfile = computed(() => current.kind === 'local')
 const menuProfile = computed(() => profiles.value.find(profile => profile.id === profileMenu.profileID))
 const menuProfileIsLocal = computed(() => menuProfile.value?.kind === 'local')
+const menuProfileRunning = computed(() => Boolean(menuProfile.value?.id && runningProfileIds.value.has(menuProfile.value.id)))
 const draftActive = computed(() => draftOpen.value && !current.id)
 const draftName = computed(() => (draftActive.value ? current.name : draftSnapshot.value.name) || t('launcher.unsaved'))
 const draftSummary = computed(() => {
@@ -511,10 +661,38 @@ const filteredProfiles = computed(() => {
   const query = searchQuery.value.trim().toLowerCase()
   if (!query) return profiles.value
   return profiles.value.filter(profile =>
-    [profile.name, profile.ssh_host, profile.ssh_user, profile.kind]
+    [profile.name, profile.group, profile.ssh_host, profile.ssh_user, profile.kind]
       .some(value => String(value || '').toLowerCase().includes(query))
   )
 })
+const hasProfileGroups = computed(() => profiles.value.some(profile => Boolean(profile.group?.trim())))
+const groupedProfiles = computed(() => {
+  const map = new Map<string, { key: string; label: string; items: Profile[] }>()
+  for (const profile of filteredProfiles.value) {
+    const raw = (profile.group || '').trim()
+    const key = raw || '__ungrouped__'
+    const label = raw || t('launcher.ungrouped')
+    let bucket = map.get(key)
+    if (!bucket) {
+      bucket = { key, label, items: [] }
+      map.set(key, bucket)
+    }
+    bucket.items.push(profile)
+  }
+  return Array.from(map.values())
+})
+
+function toggleProfileGroup(key: string) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsedGroups.value = next
+  try {
+    localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(Array.from(next)))
+  } catch {
+    // ignore
+  }
+}
 const currentStatus = computed<SessionStatus | null>(() => (current.id ? statusByProfile.value[current.id] || null : null))
 // Profiles whose Start request is still in flight: gives instant feedback on
 // click, before the first status poll can report the "starting" phase.
@@ -641,7 +819,7 @@ const isDirty = computed(() => {
     : {}
   const target = current as Partial<Profile>
   const keys: (keyof Profile)[] = [
-    'name', 'kind', 'ssh_host', 'ssh_port', 'ssh_user', 'auth_method',
+    'name', 'group', 'kind', 'ssh_host', 'ssh_port', 'ssh_user', 'auth_method',
     'private_key_path', 'remote_host', 'remote_port', 'local_host', 'local_port',
     'local_url_path', 'health_check_url', 'open_browser',
     'pre_start_commands', 'start_command'
@@ -975,6 +1153,173 @@ function openMenuProfileInSftp() {
   const profile = menuProfile.value
   closeProfileMenu()
   if (profile) openProfileInSftp(profile)
+}
+
+function startMenuProfile() {
+  closeProfileMenu()
+  void startSession()
+}
+
+function stopMenuProfileForwarding() {
+  closeProfileMenu()
+  void stopForwarding()
+}
+
+function openMenuProfileTerminal() {
+  closeProfileMenu()
+  void openTerminal()
+}
+
+function schedulePortCheck() {
+  if (!tauriMode || isLocalProfile.value) {
+    portConflict.value = null
+    return
+  }
+  const host = (current.local_host || '127.0.0.1').trim()
+  const port = Number(current.local_port || 0)
+  if (!host || port < 1 || port > 65535 || currentStatus.value?.running) {
+    portConflict.value = null
+    return
+  }
+  if (portCheckTimer !== null) window.clearTimeout(portCheckTimer)
+  const seq = ++portCheckSeq
+  portCheckTimer = window.setTimeout(async () => {
+    portCheckTimer = null
+    try {
+      const res = await postJSON<PortCheckResult>('/api/port-check', { host, port, suggest_count: 3 })
+      if (seq !== portCheckSeq) return
+      portConflict.value = res
+    } catch {
+      if (seq === portCheckSeq) portConflict.value = null
+    }
+  }, 320)
+}
+
+function applySuggestedPort(port: number) {
+  current.local_port = port
+  portConflict.value = null
+  schedulePortCheck()
+}
+
+watch(
+  () => [current.id, current.kind, current.local_host, current.local_port, currentStatus.value?.running],
+  () => schedulePortCheck()
+)
+
+async function browsePrivateKey() {
+  try {
+    const picked = await postJSON<string | null>('/api/backend/pick-file', {
+      title: t('launcher.pickPrivateKey'),
+      default_dir: '~/.ssh',
+    })
+    if (picked) current.private_key_path = picked
+  } catch (error) {
+    ElMessage.error((error as Error).message)
+  }
+}
+
+async function browseXAuthority() {
+  try {
+    const picked = await postJSON<string | null>('/api/backend/pick-file', {
+      title: t('launcher.pickXAuthority'),
+      default_dir: '~',
+    })
+    if (picked) current.x11.xauthority = picked
+  } catch (error) {
+    ElMessage.error((error as Error).message)
+  }
+}
+
+function runningSessionURL(): string {
+  if (currentStatus.value?.url) return currentStatus.value.url
+  const path = current.local_url_path || '/'
+  return `http://${localAddress.value}${path.startsWith('/') ? path : `/${path}`}`
+}
+
+function openRunningSessionPage() {
+  const url = runningSessionURL()
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(
+      {
+        type: 'chemssh-launcher:open-session-url',
+        url,
+        name: current.name || 'ChemSSH',
+        profile_id: current.id || '',
+      },
+      window.location.origin
+    )
+    return
+  }
+  window.open(url, '_blank')
+}
+
+async function copyRunningSessionUrl() {
+  try {
+    await navigator.clipboard.writeText(runningSessionURL())
+    ElMessage.success(t('launcher.urlCopied'))
+  } catch {
+    ElMessage.error(t('backend.clipboardUnsupported'))
+  }
+}
+
+async function openSshConfigImport() {
+  sshImportDialog.visible = true
+  sshImportDialog.loading = true
+  sshImportDialog.candidates = []
+  sshImportDialog.selected = new Set()
+  sshImportDialog.group = ''
+  try {
+    const res = await api<{ path: string; exists: boolean; candidates: SshConfigCandidate[] }>('/api/profiles/ssh-config-candidates')
+    sshImportDialog.path = res.path || ''
+    sshImportDialog.exists = Boolean(res.exists)
+    sshImportDialog.candidates = res.candidates || []
+    const preselected = new Set<string>()
+    for (const c of sshImportDialog.candidates) {
+      if (!c.already_exists) preselected.add(c.name)
+    }
+    sshImportDialog.selected = preselected
+  } catch (error) {
+    ElMessage.error((error as Error).message)
+    sshImportDialog.visible = false
+  } finally {
+    sshImportDialog.loading = false
+  }
+}
+
+function toggleSshCandidate(name: string) {
+  const next = new Set(sshImportDialog.selected)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  sshImportDialog.selected = next
+}
+
+async function confirmSshConfigImport() {
+  const chosen = sshImportDialog.candidates.filter(c => sshImportDialog.selected.has(c.name))
+  if (!chosen.length) return
+  sshImportDialog.importing = true
+  try {
+    const created = await postJSON<Profile[]>('/api/profiles/ssh-config-import', {
+      candidates: chosen,
+      group: sshImportDialog.group.trim(),
+    })
+    sshImportDialog.visible = false
+    await loadProfiles()
+    if (created.length) applyProfile(created[0])
+    notifyProfilesChanged()
+    ElMessage.success(t('launcher.importSshConfigDone', { count: created.length }))
+  } catch (error) {
+    ElMessage.error((error as Error).message)
+  } finally {
+    sshImportDialog.importing = false
+  }
+}
+
+function handleLauncherSaveShortcut(event: KeyboardEvent) {
+  const mod = event.ctrlKey || event.metaKey
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
+    event.preventDefault()
+    void saveProfile()
+  }
 }
 
 async function loadProfiles() {
@@ -1427,6 +1772,7 @@ onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   document.addEventListener('click', handleProfileMenuDocumentClick)
   window.addEventListener('keydown', handleProfileMenuKeydown)
+  window.addEventListener('keydown', handleLauncherSaveShortcut)
   window.addEventListener('scroll', closeProfileMenu, true)
   window.addEventListener('resize', closeProfileMenu)
 })
@@ -1436,11 +1782,15 @@ onBeforeUnmount(() => {
   if (statusTimerId) {
     clearTimeout(statusTimerId)
   }
+  if (portCheckTimer !== null) {
+    clearTimeout(portCheckTimer)
+  }
   disconnectLogStream()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   window.removeEventListener('beforeunload', handleBeforeUnload)
   document.removeEventListener('click', handleProfileMenuDocumentClick)
   window.removeEventListener('keydown', handleProfileMenuKeydown)
+  window.removeEventListener('keydown', handleLauncherSaveShortcut)
   window.removeEventListener('scroll', closeProfileMenu, true)
   window.removeEventListener('resize', closeProfileMenu)
 })

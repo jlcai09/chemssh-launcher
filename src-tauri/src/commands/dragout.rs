@@ -57,6 +57,8 @@ pub struct DragOutRequest {
 pub struct ActiveWorkSummary {
     pub active_transfers: usize,
     pub active_drag_jobs: usize,
+    pub active_sessions: usize,
+    pub active_terminals: usize,
 }
 
 fn emit_drag_job(app: &AppHandle, on_event: Option<&Channel<DragJob>>, job: DragJob) {
@@ -106,6 +108,8 @@ pub fn has_active_work(state: State<'_, AppState>) -> ActiveWorkSummary {
     ActiveWorkSummary {
         active_transfers: state.transfers.active_count(),
         active_drag_jobs: state.drag_jobs.active_count(),
+        active_sessions: state.sessions.active_count(),
+        active_terminals: state.terminals.active_count(),
     }
 }
 

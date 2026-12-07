@@ -26,9 +26,6 @@ const EXTRACT_SUFFIXES: [suffix: string, tools: ArchiveToolName[]][] = [
   ['.tar.xz', ['tar', 'xz']],
   ['.txz', ['tar', 'xz']],
   ['.tar', ['tar']],
-  ['.zst', ['zstd']],
-  ['.gz', ['gzip']],
-  ['.xz', ['xz']],
   ['.zip', ['unzip']],
   ['.7z', ['seven_zip']]
 ]

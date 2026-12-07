@@ -113,11 +113,64 @@
 
         <div class="path-bar">
           <el-input
+            v-if="pathEditing[paneName]"
+            :ref="(el: unknown) => setPathInputRef(paneName, el)"
             class="path-input"
             :model-value="activeTab(paneName)?.path || ''"
             @update:model-value="setPath(paneName, String($event))"
-            @keydown.enter="goPath(paneName)"
+            @keydown.enter="commitPathEdit(paneName)"
+            @keydown.esc="pathEditing[paneName] = false"
+            @blur="pathEditing[paneName] = false"
           />
+          <div
+            v-else
+            class="sftp-breadcrumb-bar"
+            :title="activeTab(paneName)?.path || ''"
+            @click.self="beginPathEdit(paneName)"
+          >
+            <template v-for="(crumb, idx) in pathBreadcrumbs(paneName)" :key="crumb.path + ':' + idx">
+              <span v-if="idx > 0" class="sftp-breadcrumb-sep" aria-hidden="true">/</span>
+              <button
+                type="button"
+                class="sftp-breadcrumb-seg"
+                :class="{ 'is-last': idx === pathBreadcrumbs(paneName).length - 1 }"
+                @click="navigateBreadcrumb(paneName, crumb.path)"
+              >
+                {{ crumb.label }}
+              </button>
+            </template>
+            <button
+              type="button"
+              class="sftp-breadcrumb-edit"
+              :title="t('sftp.editPath')"
+              :aria-label="t('sftp.editPath')"
+              @click.stop="beginPathEdit(paneName)"
+            >
+              <el-icon><Edit /></el-icon>
+            </button>
+          </div>
+          <div class="sftp-filter-wrap">
+            <el-icon class="sftp-filter-icon"><Search /></el-icon>
+            <input
+              :ref="(el: unknown) => setFilterInputRef(paneName, el)"
+              v-model="paneFilters[paneName]"
+              class="sftp-filter-input"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              :placeholder="t('sftp.filterPlaceholder')"
+              @keydown.esc.stop="paneFilters[paneName] = ''"
+            />
+            <button
+              v-if="paneFilters[paneName]"
+              type="button"
+              class="sftp-filter-clear"
+              :aria-label="t('launcher.logFilterClear')"
+              @click="paneFilters[paneName] = ''"
+            >
+              <el-icon><Close /></el-icon>
+            </button>
+          </div>
         </div>
 
         <div class="file-toolbar">
@@ -161,6 +214,40 @@
               </el-tooltip>
             </div>
           </div>
+          <el-tooltip :content="t('sftp.home')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+            <el-button :icon="House" circle :disabled="!activeTab(paneName)" @click="goHome(paneName)" />
+          </el-tooltip>
+          <el-popover placement="bottom-start" :width="280" trigger="click" popper-class="sftp-bookmarks-popover">
+            <template #reference>
+              <el-button
+                :icon="Star"
+                circle
+                :type="isCurrentPathBookmarked(paneName) ? 'primary' : 'default'"
+                :title="t('sftp.bookmarks')"
+                :disabled="!activeTab(paneName)"
+              />
+            </template>
+            <div class="sftp-bookmarks-panel">
+              <div class="sftp-bookmarks-head">
+                <strong>{{ t('sftp.bookmarks') }}</strong>
+                <el-button size="small" text type="primary" @click="toggleCurrentBookmark(paneName)">
+                  {{ isCurrentPathBookmarked(paneName) ? t('sftp.bookmarkRemove') : t('sftp.bookmarkAdd') }}
+                </el-button>
+              </div>
+              <div v-if="paneBookmarks(paneName).length" class="sftp-bookmarks-list">
+                <div v-for="bm in paneBookmarks(paneName)" :key="bm" class="sftp-bookmark-row">
+                  <button type="button" class="sftp-bookmark-jump" :title="bm" @click="jumpToBookmark(paneName, bm)">
+                    <el-icon><FolderOpened /></el-icon>
+                    <span>{{ bm }}</span>
+                  </button>
+                  <button type="button" class="sftp-bookmark-del" :title="t('sftp.bookmarkRemove')" @click="removeBookmark(paneName, bm)">
+                    <el-icon><Close /></el-icon>
+                  </button>
+                </div>
+              </div>
+              <div v-else class="sftp-bookmarks-empty">{{ t('sftp.bookmarksEmpty') }}</div>
+            </div>
+          </el-popover>
           <el-tooltip :content="activeTab(paneName)?.showHidden ? t('sftp.hideDotfiles') : t('sftp.showDotfiles')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
             <el-button
               :icon="activeTab(paneName)?.showHidden ? View : Hide"
@@ -311,7 +398,7 @@
                 <span class="file-cell file-time-cell" />
               </div>
               <div v-if="visibleEntries(paneName).length === 0" class="empty-state compact">
-                {{ activeTab(paneName)?.loading ? t('sftp.loadingDirectory') : t('sftp.emptyDirectory') }}
+                {{ activeTab(paneName)?.loading ? t('sftp.loadingDirectory') : paneFilters[paneName].trim() ? t('sftp.filterNoMatch', { query: paneFilters[paneName].trim() }) : t('sftp.emptyDirectory') }}
               </div>
               <div class="file-list-virtual-spacer" :style="{ height: `${topSpacerHeight(paneName)}px` }" aria-hidden="true" />
               <div
@@ -649,9 +736,12 @@ import {
   FolderAdd,
   FolderOpened,
   Hide,
+  House,
   Link,
   Plus,
   Refresh,
+  Search,
+  Star,
   Upload,
   View
 } from '@element-plus/icons-vue'
@@ -1270,6 +1360,172 @@ function setFocusedPane(paneName: PaneName) {
   focusedPane.value = paneName
 }
 
+const SFTP_SHOW_HIDDEN_KEY = 'chemssh-launcher.sftp-show-hidden'
+const SFTP_BOOKMARKS_KEY = 'chemssh-launcher.sftp-bookmarks'
+
+function readStoredShowHidden(): boolean {
+  try {
+    return localStorage.getItem(SFTP_SHOW_HIDDEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeStoredShowHidden(enabled: boolean) {
+  try {
+    localStorage.setItem(SFTP_SHOW_HIDDEN_KEY, enabled ? '1' : '0')
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function loadStoredBookmarks(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(SFTP_BOOKMARKS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') return parsed as Record<string, string[]>
+  } catch {
+    // ignore corrupt bookmarks
+  }
+  return {}
+}
+
+const bookmarksByTarget = reactive<Record<string, string[]>>(loadStoredBookmarks())
+const pathEditing = reactive<Record<PaneName, boolean>>({ left: false, right: false })
+const paneFilters = reactive<Record<PaneName, string>>({ left: '', right: '' })
+const pathInputRefs: Record<PaneName, any> = { left: null, right: null }
+const filterInputRefs: Record<PaneName, HTMLInputElement | null> = { left: null, right: null }
+
+function setPathInputRef(paneName: PaneName, el: unknown) {
+  pathInputRefs[paneName] = el || null
+}
+
+function setFilterInputRef(paneName: PaneName, el: unknown) {
+  filterInputRefs[paneName] = el instanceof HTMLInputElement ? el : null
+}
+
+function bookmarkTargetKey(tab: FileTab | undefined): string {
+  if (!tab) return ''
+  return tab.kind === 'local' ? 'local' : `remote:${tab.profileID || tab.profileName || 'unknown'}`
+}
+
+function persistBookmarks() {
+  try {
+    localStorage.setItem(SFTP_BOOKMARKS_KEY, JSON.stringify({ ...bookmarksByTarget }))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function paneBookmarks(paneName: PaneName): string[] {
+  const key = bookmarkTargetKey(activeTab(paneName))
+  return key ? (bookmarksByTarget[key] || []) : []
+}
+
+function isCurrentPathBookmarked(paneName: PaneName): boolean {
+  const tab = activeTab(paneName)
+  if (!tab) return false
+  const current = (tab.loadedPath || tab.path || '').trim()
+  if (!current) return false
+  return paneBookmarks(paneName).includes(current)
+}
+
+function toggleCurrentBookmark(paneName: PaneName) {
+  const tab = activeTab(paneName)
+  const key = bookmarkTargetKey(tab)
+  if (!tab || !key) return
+  const current = (tab.loadedPath || tab.path || '').trim()
+  if (!current) return
+  const list = bookmarksByTarget[key] ? [...bookmarksByTarget[key]] : []
+  const idx = list.indexOf(current)
+  if (idx >= 0) {
+    list.splice(idx, 1)
+  } else {
+    list.unshift(current)
+  }
+  bookmarksByTarget[key] = list.slice(0, 30)
+  persistBookmarks()
+}
+
+function removeBookmark(paneName: PaneName, path: string) {
+  const key = bookmarkTargetKey(activeTab(paneName))
+  if (!key || !bookmarksByTarget[key]) return
+  bookmarksByTarget[key] = bookmarksByTarget[key].filter(item => item !== path)
+  persistBookmarks()
+}
+
+function jumpToBookmark(paneName: PaneName, path: string) {
+  setPath(paneName, path)
+  void goPath(paneName)
+}
+
+function goHome(paneName: PaneName) {
+  const tab = activeTab(paneName)
+  if (!tab) return
+  setPath(paneName, tab.kind === 'local' ? (home.value || '.') : '.')
+  void goPath(paneName)
+}
+
+function pathBreadcrumbs(paneName: PaneName): Array<{ label: string; path: string }> {
+  const tab = activeTab(paneName)
+  const raw = (tab?.path || '').trim()
+  if (!raw) return []
+  const isWinDrive = tab?.kind === 'local' && /^[A-Za-z]:/.test(raw)
+  if (isWinDrive) {
+    const normalized = raw.replace(/\//g, '\\')
+    const drive = normalized.slice(0, 2)
+    const rest = normalized.slice(2).split('\\').filter(Boolean)
+    const crumbs: Array<{ label: string; path: string }> = [{ label: `${drive}\\`, path: `${drive}\\` }]
+    let acc = `${drive}\\`
+    for (const part of rest) {
+      acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`
+      crumbs.push({ label: part, path: acc })
+    }
+    return crumbs
+  }
+  if (raw.startsWith('/')) {
+    const parts = raw.split('/').filter(Boolean)
+    const crumbs: Array<{ label: string; path: string }> = [{ label: '/', path: '/' }]
+    let acc = ''
+    for (const part of parts) {
+      acc += `/${part}`
+      crumbs.push({ label: part, path: acc })
+    }
+    return crumbs
+  }
+  const parts = raw.split('/').filter(Boolean)
+  const crumbs: Array<{ label: string; path: string }> = []
+  let acc = ''
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part
+    crumbs.push({ label: part, path: acc })
+  }
+  return crumbs.length ? crumbs : [{ label: raw, path: raw }]
+}
+
+function navigateBreadcrumb(paneName: PaneName, path: string) {
+  const tab = activeTab(paneName)
+  if (!tab || tab.path === path) return
+  setPath(paneName, path)
+  void goPath(paneName)
+}
+
+function beginPathEdit(paneName: PaneName) {
+  if (!activeTab(paneName)) return
+  pathEditing[paneName] = true
+  void nextTick(() => {
+    const comp = pathInputRefs[paneName]
+    comp?.focus?.()
+    comp?.select?.()
+  })
+}
+
+function commitPathEdit(paneName: PaneName) {
+  pathEditing[paneName] = false
+  void goPath(paneName)
+}
+
 function localTab(path: string): FileTab {
   return {
     id: newID(),
@@ -1280,7 +1536,7 @@ function localTab(path: string): FileTab {
     entries: [],
     selected: [],
     loading: false,
-    showHidden: false,
+    showHidden: readStoredShowHidden(),
     anchorPath: '',
     history: []
   }
@@ -1297,7 +1553,7 @@ function pendingRemoteTab(profile: Profile, path: string): FileTab {
     entries: [],
     selected: [],
     loading: true,
-    showHidden: false,
+    showHidden: readStoredShowHidden(),
     anchorPath: '',
     history: [],
     profileID: profile.id,
@@ -1649,7 +1905,11 @@ function visibleEntries(paneName: PaneName) {
 function visibleEntriesForPane(paneName: PaneName) {
   const tab = activeTab(paneName)
   if (!tab) return []
-  const entries = tab.showHidden ? tab.entries : tab.entries.filter(entry => !entry.name.startsWith('.'))
+  let entries = tab.showHidden ? tab.entries : tab.entries.filter(entry => !entry.name.startsWith('.'))
+  const filter = paneFilters[paneName].trim().toLowerCase()
+  if (filter) {
+    entries = entries.filter(entry => entry.name.toLowerCase().includes(filter))
+  }
   return sortEntries(paneName, entries)
 }
 
@@ -2167,6 +2427,7 @@ function toggleHidden(paneName: PaneName) {
   const tab = activeTab(paneName)
   if (!tab) return
   tab.showHidden = !tab.showHidden
+  writeStoredShowHidden(tab.showHidden)
   if (!tab.showHidden) {
     tab.selected = tab.selected.filter(entry => !entry.name.startsWith('.'))
     if (tab.anchorPath && !visibleEntries(paneName).some(entry => entry.path === tab.anchorPath)) tab.anchorPath = ''
@@ -2499,6 +2760,7 @@ async function loadTab(paneName: PaneName, tab = activeTab(paneName), options: {
     // 进入新目录时立刻清空旧列表，避免加载期间仍显示上一级内容；
     // 同一路径的刷新保留旧行，防止新建/删除后闪烁。
     if (resolvedPath !== tab.loadedPath) {
+      paneFilters[paneName] = ''
       tab.entries = rawFileEntries([])
       const body = panes[paneName].bodyRef
       if (body) {
@@ -3455,7 +3717,7 @@ async function deleteSelected(paneName: PaneName) {
     return
   }
   if (tab.kind === 'remote') {
-    const directories = selected.filter(entry => entry.is_dir)
+    const directories = selected.filter(entry => entry.is_dir && !entry.is_symlink)
     if (directories.length > 0) {
       inspectingPanes.add(paneName)
       const summary = await inspectDeleteDirectories(tab, directories).finally(() => {
@@ -5100,14 +5362,63 @@ function isEditableTarget(target: EventTarget | null) {
 }
 
 function handleDeleteKey(event: KeyboardEvent) {
-  if (event.key !== 'Delete' || event.repeat) return
-  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-  if (event.defaultPrevented) return
+  if (event.repeat || event.defaultPrevented) return
   const root = sftpRoot.value
   if (!root || root.getClientRects().length === 0) return
-  if (isEditableTarget(event.target)) return
   if (document.querySelector('.el-overlay, .upload-conflict-backdrop')) return
+  const mod = event.ctrlKey || event.metaKey
   const paneName = focusedPane.value
+
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    const input = filterInputRefs[paneName]
+    input?.focus()
+    input?.select()
+    return
+  }
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'l') {
+    event.preventDefault()
+    beginPathEdit(paneName)
+    return
+  }
+  if (isEditableTarget(event.target)) return
+
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'c') {
+    if (selectedEntries(paneName).length > 0) {
+      event.preventDefault()
+      copyEntriesToClipboard(paneName)
+    }
+    return
+  }
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'v') {
+    if (fileClipboard.value?.entries.length) {
+      event.preventDefault()
+      void pasteClipboard(paneName)
+    }
+    return
+  }
+  if (mod || event.altKey || event.shiftKey) return
+
+  if (event.key === 'F2') {
+    if (selectedEntries(paneName).length === 1) {
+      event.preventDefault()
+      void renameSelected(paneName)
+    }
+    return
+  }
+  if (event.key === 'F5') {
+    event.preventDefault()
+    void loadTab(paneName)
+    return
+  }
+  if (event.key === 'Backspace') {
+    if (parentDirectoryEntry(paneName)) {
+      event.preventDefault()
+      void openParentDirectory(paneName)
+    }
+    return
+  }
+  if (event.key !== 'Delete') return
   if (selectedEntries(paneName).length === 0) return
   event.preventDefault()
   closeContextMenu()

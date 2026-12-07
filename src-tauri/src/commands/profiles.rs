@@ -44,6 +44,7 @@ pub(crate) fn save_profile_impl(
 ) -> Result<SaveProfileResponse, String> {
     let mut profile = req.profile;
     profile.name = profile.name.trim().to_string();
+    profile.group = profile.group.trim().to_string();
     profile.ssh_host = profile.ssh_host.trim().to_string();
     profile.ssh_user = profile.ssh_user.trim().to_string();
     profile.private_key_path = profile.private_key_path.trim().to_string();
@@ -299,6 +300,279 @@ pub fn check_local_port(host: String, port: u16, suggest_count: Option<usize>) -
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshConfigCandidate {
+    pub name: String,
+    pub ssh_host: String,
+    pub ssh_port: u16,
+    pub ssh_user: String,
+    pub auth_method: String,
+    pub private_key_path: String,
+    #[serde(default)]
+    pub already_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshConfigCandidatesResponse {
+    pub path: String,
+    pub exists: bool,
+    pub candidates: Vec<SshConfigCandidate>,
+}
+
+fn default_ssh_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| std::path::PathBuf::from(home).join(".ssh").join("config"))
+}
+
+fn expand_ssh_config_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home_path = std::path::PathBuf::from(home);
+            let joined = if trimmed == "~" {
+                home_path
+            } else {
+                home_path.join(&trimmed[2..])
+            };
+            return joined.to_string_lossy().into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn parse_ssh_config_str(content: &str) -> Vec<SshConfigCandidate> {
+    #[derive(Default, Clone)]
+    struct Block {
+        aliases: Vec<String>,
+        is_wildcard_all: bool,
+        hostname: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Strip inline comments only outside quotes.
+        let mut clean = String::with_capacity(trimmed.len());
+        let mut in_quotes = false;
+        for ch in trimmed.chars() {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if ch == '#' && !in_quotes {
+                break;
+            }
+            clean.push(ch);
+        }
+        let line = clean.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let (key, val) = if let Some(idx) = line.find(|c: char| c.is_ascii_whitespace() || c == '=') {
+            let k = &line[..idx];
+            let rest = line[idx..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '=');
+            (k.to_ascii_lowercase(), rest.trim())
+        } else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+
+        if key == "host" {
+            if let Some(prev) = current.take() {
+                blocks.push(prev);
+            }
+            let tokens: Vec<String> = val.split_whitespace().map(|s| s.to_string()).collect();
+            let is_wildcard_all = tokens.iter().any(|t| t == "*");
+            let concrete: Vec<String> = tokens
+                .into_iter()
+                .filter(|t| !t.contains('*') && !t.contains('?') && !t.starts_with('!'))
+                .collect();
+            current = Some(Block {
+                aliases: concrete,
+                is_wildcard_all,
+                ..Block::default()
+            });
+            continue;
+        }
+        if key == "match" {
+            if let Some(prev) = current.take() {
+                blocks.push(prev);
+            }
+            current = None;
+            continue;
+        }
+
+        let Some(block) = current.as_mut() else {
+            continue;
+        };
+        let unquoted = val.trim_matches('"').trim_matches('\'');
+        match key.as_str() {
+            "hostname" if block.hostname.is_none() => {
+                block.hostname = Some(unquoted.to_string());
+            }
+            "user" if block.user.is_none() => {
+                block.user = Some(unquoted.to_string());
+            }
+            "port" if block.port.is_none() => {
+                if let Ok(p) = unquoted.parse::<u16>() {
+                    if p > 0 {
+                        block.port = Some(p);
+                    }
+                }
+            }
+            "identityfile" if block.identity_file.is_none() => {
+                block.identity_file = Some(expand_ssh_config_path(unquoted));
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = current {
+        blocks.push(prev);
+    }
+
+    let mut default_user: Option<String> = None;
+    let mut default_port: Option<u16> = None;
+    let mut default_key: Option<String> = None;
+    for block in &blocks {
+        if block.is_wildcard_all {
+            if default_user.is_none() {
+                default_user = block.user.clone();
+            }
+            if default_port.is_none() {
+                default_port = block.port;
+            }
+            if default_key.is_none() {
+                default_key = block.identity_file.clone();
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for block in blocks {
+        for alias in block.aliases {
+            if !seen.insert(alias.clone()) {
+                continue;
+            }
+            let ssh_host = block.hostname.clone().unwrap_or_else(|| alias.clone());
+            let ssh_port = block.port.or(default_port).unwrap_or(22);
+            let ssh_user = block.user.clone().or_else(|| default_user.clone()).unwrap_or_default();
+            let private_key_path = block
+                .identity_file
+                .clone()
+                .or_else(|| default_key.clone())
+                .unwrap_or_default();
+            let auth_method = if private_key_path.is_empty() {
+                AUTH_PASSWORD.to_string()
+            } else {
+                AUTH_PRIVATE_KEY.to_string()
+            };
+            out.push(SshConfigCandidate {
+                name: alias,
+                ssh_host,
+                ssh_port,
+                ssh_user,
+                auth_method,
+                private_key_path,
+                already_exists: false,
+            });
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub fn list_ssh_config_candidates(
+    state: State<'_, AppState>,
+) -> Result<SshConfigCandidatesResponse, String> {
+    let Some(path) = default_ssh_config_path() else {
+        return Ok(SshConfigCandidatesResponse {
+            path: String::new(),
+            exists: false,
+            candidates: Vec::new(),
+        });
+    };
+    let path_str = path.to_string_lossy().into_owned();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SshConfigCandidatesResponse {
+                path: path_str,
+                exists: false,
+                candidates: Vec::new(),
+            });
+        }
+        Err(err) => return Err(format!("failed to read {}: {err}", path_str)),
+    };
+
+    let existing = state.profiles.list().unwrap_or_default();
+    let mut candidates = parse_ssh_config_str(&raw);
+    for cand in &mut candidates {
+        cand.already_exists = existing.iter().any(|p| {
+            p.name.eq_ignore_ascii_case(&cand.name)
+                || (!p.ssh_host.is_empty()
+                    && p.ssh_host.eq_ignore_ascii_case(&cand.ssh_host)
+                    && p.ssh_port == cand.ssh_port
+                    && (cand.ssh_user.is_empty() || p.ssh_user == cand.ssh_user))
+        });
+    }
+    Ok(SshConfigCandidatesResponse {
+        path: path_str,
+        exists: true,
+        candidates,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportSshConfigRequest {
+    pub candidates: Vec<SshConfigCandidate>,
+    #[serde(default)]
+    pub group: String,
+}
+
+#[tauri::command]
+pub fn import_ssh_config_candidates(
+    state: State<'_, AppState>,
+    request: ImportSshConfigRequest,
+) -> Result<Vec<Profile>, String> {
+    let mut created = Vec::new();
+    let group = request.group.trim().to_string();
+    for cand in request.candidates {
+        let mut profile = Profile::remote_defaults();
+        profile.name = cand.name.trim().to_string();
+        profile.group = group.clone();
+        profile.ssh_host = cand.ssh_host.trim().to_string();
+        profile.ssh_port = if cand.ssh_port == 0 { 22 } else { cand.ssh_port };
+        profile.ssh_user = if cand.ssh_user.trim().is_empty() {
+            "user".to_string()
+        } else {
+            cand.ssh_user.trim().to_string()
+        };
+        if !cand.private_key_path.trim().is_empty() {
+            profile.auth_method = AUTH_PRIVATE_KEY.to_string();
+            profile.private_key_path = cand.private_key_path.trim().to_string();
+        } else {
+            profile.auth_method = AUTH_PASSWORD.to_string();
+        }
+        if profile.name.is_empty() || profile.ssh_host.is_empty() {
+            continue;
+        }
+        let saved = state.profiles.save(profile).map_err(|e| e.to_string())?;
+        created.push(saved);
+    }
+    Ok(created)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +806,44 @@ mod tests {
                 .as_deref(),
             Some("ORIG_PW_DUMMY")
         );
+    }
+
+    #[test]
+    fn parse_ssh_config_extracts_concrete_hosts_with_wildcard_defaults() {
+        let raw = r#"
+# Global defaults
+Host *
+    User default-user
+    Port 2200
+
+Host hpc-login gpu-node
+    HostName example.com
+    User user
+    Port 2222
+    IdentityFile /home/user/.ssh/id_ed25519
+
+Host *.internal !excluded
+    HostName ignored.example.com
+
+Host fallback-host
+    HostName fallback.example.com
+"#;
+        let parsed = parse_ssh_config_str(raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "hpc-login");
+        assert_eq!(parsed[0].ssh_host, "example.com");
+        assert_eq!(parsed[0].ssh_user, "user");
+        assert_eq!(parsed[0].ssh_port, 2222);
+        assert_eq!(parsed[0].auth_method, AUTH_PRIVATE_KEY);
+        assert_eq!(parsed[0].private_key_path, "/home/user/.ssh/id_ed25519");
+
+        assert_eq!(parsed[1].name, "gpu-node");
+        assert_eq!(parsed[1].ssh_host, "example.com");
+
+        assert_eq!(parsed[2].name, "fallback-host");
+        assert_eq!(parsed[2].ssh_host, "fallback.example.com");
+        assert_eq!(parsed[2].ssh_user, "default-user");
+        assert_eq!(parsed[2].ssh_port, 2200);
+        assert_eq!(parsed[2].auth_method, AUTH_PASSWORD);
     }
 }

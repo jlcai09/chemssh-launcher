@@ -26,12 +26,18 @@ pub struct WindowRevealState {
 }
 
 impl WindowRevealState {
-    fn reveal_main_window(&self, app: &AppHandle, maximize: bool) -> Result<(), String> {
+    fn reveal_main_window(&self, app: &AppHandle, default_maximize: bool) -> Result<(), String> {
         if self.revealed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let should_maximize = app
+            .try_state::<crate::state::AppState>()
+            .and_then(|s| core_config::load_ui_settings_file(&s.settings_path).ok())
+            .and_then(|s| s.window_bounds)
+            .map(|b| b.maximized)
+            .unwrap_or(default_maximize);
         if let Some(window) = app.get_webview_window("main") {
-            if maximize {
+            if should_maximize {
                 let _ = window.maximize();
             }
             window.show().map_err(|e| e.to_string())?;
@@ -85,6 +91,6 @@ mod tests {
 
     #[test]
     fn ping_returns_package_version() {
-        assert_eq!(ping(), "0.4.0");
+        assert_eq!(ping(), "0.4.1");
     }
 }

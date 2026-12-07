@@ -469,6 +469,24 @@ impl TerminalManager {
         self.terminals.read().ok().and_then(|g| g.get(id).cloned())
     }
 
+    /// Non-blocking count of live (non-exited) SSH terminal sessions.
+    pub fn active_count(&self) -> usize {
+        self.terminals
+            .read()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|term| {
+                        term.hub
+                            .lock()
+                            .map(|hub| !hub.exited)
+                            .unwrap_or(true)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     fn insert(&self, id: String, active: Arc<ActiveTerminal>) {
         if let Ok(mut g) = self.terminals.write() {
             g.insert(id, active);

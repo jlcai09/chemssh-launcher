@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "chemssh-launcher-tauri"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "core-installer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "core-config",
  "serde",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "core-secret"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "core-session"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "core-ssh"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "core-transfer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "core-ssh",
  "dirs 6.0.0",
@@ -5817,7 +5817,7 @@ dependencies = [
 
 [[package]]
 name = "win-native"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "png",
  "serde",

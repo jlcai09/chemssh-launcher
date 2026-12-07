@@ -103,16 +103,23 @@
             >
               <el-icon><FolderAdd /></el-icon>
             </button>
-            <button
-              type="button"
-              class="terminal-sessions-refresh"
-              :title="t('sftp.uploadFile')"
-              :aria-label="t('sftp.uploadFile')"
-              :disabled="!sftpPanelAvailable"
-              @click="triggerSftpUpload('files')"
-            >
-              <el-icon><Upload /></el-icon>
-            </button>
+            <el-dropdown trigger="click" placement="bottom" :disabled="!sftpPanelAvailable" @command="(cmd: string | number | object) => triggerSftpUpload(String(cmd) as 'files' | 'folder')">
+              <button
+                type="button"
+                class="terminal-sessions-refresh"
+                :title="t('terminal.sftpUploadMenu')"
+                :aria-label="t('terminal.sftpUploadMenu')"
+                :disabled="!sftpPanelAvailable"
+              >
+                <el-icon><Upload /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="files" :icon="Upload">{{ t('sftp.uploadFile') }}</el-dropdown-item>
+                  <el-dropdown-item command="folder" :icon="FolderOpened">{{ t('sftp.uploadFolder') }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
             <button
               type="button"
               class="terminal-sessions-refresh"
@@ -132,6 +139,18 @@
               @click="deleteSftpSelection"
             >
               <el-icon><Delete /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="terminal-sftp-sync"
+              :class="{ 'is-on': sftpShowHidden }"
+              :title="sftpShowHidden ? t('sftp.hideDotfiles') : t('sftp.showDotfiles')"
+              :aria-label="sftpShowHidden ? t('sftp.hideDotfiles') : t('sftp.showDotfiles')"
+              :aria-pressed="sftpShowHidden"
+              :disabled="!sftpPanelAvailable"
+              @click="toggleSftpHidden"
+            >
+              <el-icon><View v-if="sftpShowHidden" /><Hide v-else /></el-icon>
             </button>
             <button
               type="button"
@@ -180,6 +199,15 @@
               >
                 <el-icon><Back /></el-icon>
               </button>
+              <button
+                type="button"
+                class="terminal-sftp-path-action"
+                :title="t('terminal.sftpHome')"
+                :disabled="!sftpPanelAvailable"
+                @click="goSftpHome"
+              >
+                <el-icon><House /></el-icon>
+              </button>
               <input
                 v-model="sftpPathInput"
                 class="terminal-sftp-path-input"
@@ -189,6 +217,27 @@
                 :placeholder="t('terminal.sftpPathPlaceholder')"
                 @keydown.enter.prevent.stop="goSftpPath"
               />
+            </div>
+            <div class="terminal-sftp-filterbar">
+              <el-icon class="terminal-sftp-filter-icon"><Search /></el-icon>
+              <input
+                v-model="sftpFilterQuery"
+                class="terminal-sftp-filter-input"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                :placeholder="t('terminal.sftpFilterPlaceholder')"
+                @keydown.esc.stop="sftpFilterQuery = ''"
+              />
+              <button
+                v-if="sftpFilterQuery"
+                type="button"
+                class="terminal-sftp-filter-clear"
+                :aria-label="t('launcher.logFilterClear')"
+                @click="sftpFilterQuery = ''"
+              >
+                <el-icon><Close /></el-icon>
+              </button>
             </div>
             <div ref="sftpColumnsRef" class="terminal-sftp-columns" role="row">
               <div class="terminal-sftp-col-cell is-name">
@@ -249,14 +298,16 @@
             <div v-else-if="sftpPanelLoading && !sortedSftpEntries.length && !sftpParentPath" class="terminal-sftp-hint">
               {{ t('terminal.sftpLoading') }}
             </div>
-            <div v-else-if="!sortedSftpEntries.length && !sftpParentPath" class="terminal-sftp-hint">
+            <div v-else-if="!sortedSftpEntries.length && !sftpParentPath && !sftpFilterQuery.trim()" class="terminal-sftp-hint">
               {{ t('terminal.sftpEmpty') }}
             </div>
             <div
               v-else
+              ref="sftpListRef"
               class="terminal-sftp-list"
               role="list"
               tabindex="0"
+              @scroll="handleSftpListScroll"
               @click.self="clearSftpSelection"
               @keydown="handleSftpListKeydown"
             >
@@ -278,8 +329,12 @@
                 <span class="terminal-sftp-entry-size" />
                 <span class="terminal-sftp-entry-time" />
               </button>
+              <div v-if="!sortedSftpEntries.length && sftpFilterQuery.trim()" class="terminal-sftp-hint">
+                {{ t('terminal.sftpFilterNoMatch') }}
+              </div>
+              <div v-if="sftpTopSpacer > 0" class="terminal-sftp-spacer" :style="{ height: `${sftpTopSpacer}px` }" aria-hidden="true" />
               <button
-                v-for="(entry, index) in sortedSftpEntries"
+                v-for="{ entry, index } in virtualSftpEntries"
                 :key="entry.path || entry.name"
                 type="button"
                 class="terminal-sftp-entry"
@@ -304,11 +359,13 @@
               >
                 <span class="terminal-sftp-entry-icon">
                   <el-icon><FolderOpened v-if="entry.is_dir" /><Document v-else /></el-icon>
+                  <el-icon v-if="entry.is_symlink" class="terminal-sftp-link-badge" :class="{ 'is-broken': entry.link_broken }"><Link /></el-icon>
                 </span>
                 <span class="terminal-sftp-entry-name">{{ entry.name }}</span>
                 <span class="terminal-sftp-entry-size">{{ entry.is_dir ? '' : formatBytes(entry.size) }}</span>
                 <span class="terminal-sftp-entry-time" :title="entry.mod_time || ''">{{ formatSftpTime(entry.mod_time) }}</span>
               </button>
+              <div v-if="sftpBottomSpacer > 0" class="terminal-sftp-spacer" :style="{ height: `${sftpBottomSpacer}px` }" aria-hidden="true" />
             </div>
             <div v-if="sftpSidebarActivityText" class="terminal-sftp-activity" role="status" :title="sftpSidebarActivityText">
               <span class="sftp-activity-spinner" aria-hidden="true" />
@@ -355,6 +412,7 @@
         >
           <span class="terminal-tab-dot" :class="`is-${tab.status}`" />
           <span class="terminal-tab-label">{{ tabLabel(tab) }}</span>
+          <span v-if="tab.hasActivity && tab.id !== activeTabID" class="terminal-tab-activity" :title="t('terminal.tabActivity')" />
           <span class="terminal-tab-close" role="button" tabindex="-1" @click.stop="closeTab(tab.id)" @dblclick.stop>
             <el-icon><Close /></el-icon>
           </span>
@@ -373,6 +431,8 @@
         @dragover="handleFileDragOver"
         @dragleave="handleFileDragLeave"
         @drop="handleFileDrop"
+        @contextmenu.prevent="handleTerminalContextMenu"
+        @wheel="handleTerminalWheel"
       >
         <div
           v-for="tab in tabs"
@@ -456,7 +516,45 @@
           <el-tooltip :content="t('terminal.search')" placement="top" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
             <el-button :icon="Search" circle :disabled="!activeTab" @click="toggleSearch" />
           </el-tooltip>
-          <el-popover placement="top-start" :width="260" trigger="click" popper-class="terminal-settings-popover">
+          <el-popover placement="top-start" :width="300" trigger="click" popper-class="terminal-snippets-popover">
+            <template #reference>
+              <el-button :icon="Tickets" circle :title="t('terminal.snippets')" />
+            </template>
+            <div class="terminal-snippets-panel">
+              <div class="terminal-settings-title">{{ t('terminal.snippets') }}</div>
+              <div v-if="snippets.length" class="terminal-snippets-list">
+                <div v-for="item in snippets" :key="item.id" class="terminal-snippet-row">
+                  <button
+                    type="button"
+                    class="terminal-snippet-send"
+                    :disabled="!connected"
+                    :title="item.command"
+                    @click="sendSnippet(item)"
+                  >
+                    <strong>{{ item.name }}</strong>
+                    <code>{{ item.command }}</code>
+                  </button>
+                  <button
+                    type="button"
+                    class="terminal-snippet-del"
+                    :title="t('terminal.snippetDelete')"
+                    @click="deleteSnippet(item.id)"
+                  >
+                    <el-icon><Close /></el-icon>
+                  </button>
+                </div>
+              </div>
+              <div v-else class="terminal-settings-hint">{{ t('terminal.snippetsEmpty') }}</div>
+              <form class="terminal-snippet-form" @submit.prevent="addSnippet">
+                <input v-model="newSnippetName" type="text" :placeholder="t('terminal.snippetNamePlaceholder')" />
+                <input v-model="newSnippetCommand" type="text" :placeholder="t('terminal.snippetCmdPlaceholder')" />
+                <el-button size="small" type="primary" native-type="submit" :disabled="!newSnippetCommand.trim()">
+                  {{ t('terminal.snippetAdd') }}
+                </el-button>
+              </form>
+            </div>
+          </el-popover>
+          <el-popover placement="top-start" :width="290" trigger="click" popper-class="terminal-settings-popover">
             <template #reference>
               <el-button :icon="Setting" circle :title="t('terminal.displaySettings')" />
             </template>
@@ -485,6 +583,17 @@
                 </div>
               </div>
               <div class="terminal-settings-row">
+                <span class="terminal-settings-label">{{ t('terminal.fontFamily') }}</span>
+                <el-select v-model="displaySettings.fontFamily" size="small" class="terminal-scrollback-select" @change="applyDisplayAndPersist">
+                  <el-option
+                    v-for="opt in TERMINAL_FONT_OPTIONS"
+                    :key="opt.value"
+                    :label="opt.labelKey ? t(opt.labelKey) : opt.label"
+                    :value="opt.value"
+                  />
+                </el-select>
+              </div>
+              <div class="terminal-settings-row">
                 <span class="terminal-settings-label">{{ t('terminal.scrollback') }}</span>
                 <el-select v-model="displaySettings.scrollback" size="small" class="terminal-scrollback-select" @change="applyScrollback">
                   <el-option
@@ -495,7 +604,16 @@
                   />
                 </el-select>
               </div>
+              <div class="terminal-settings-row">
+                <span class="terminal-settings-label">{{ t('terminal.copyOnSelect') }}</span>
+                <el-switch v-model="displaySettings.copyOnSelect" size="small" @change="applyDisplayAndPersist" />
+              </div>
+              <div class="terminal-settings-row">
+                <span class="terminal-settings-label">{{ t('terminal.rightClickPaste') }}</span>
+                <el-switch v-model="displaySettings.rightClickPaste" size="small" @change="applyDisplayAndPersist" />
+              </div>
               <div class="terminal-settings-hint">{{ t('terminal.searchShortcutHint') }}</div>
+              <div class="terminal-settings-hint">{{ t('terminal.zoomHint') }}</div>
             </div>
           </el-popover>
         </div>
@@ -562,6 +680,8 @@
         <span v-if="sftpSelectedEntries.length === 1 || sftpHasDownloadableSelection" class="sftp-context-separator" />
         <button type="button" role="menuitem" @click="runSftpMenuAction('newFile')">{{ t('sftp.newFile') }}</button>
         <button type="button" role="menuitem" @click="runSftpMenuAction('newFolder')">{{ t('sftp.newFolder') }}</button>
+        <button type="button" role="menuitem" @click="runSftpMenuAction('uploadFiles')">{{ t('sftp.uploadFile') }}</button>
+        <button type="button" role="menuitem" @click="runSftpMenuAction('uploadFolder')">{{ t('sftp.uploadFolder') }}</button>
         <template v-if="sftpSelectedEntries.length === 1">
           <button type="button" role="menuitem" @click="runSftpMenuAction('rename')">{{ t('sftp.rename') }}</button>
           <button type="button" role="menuitem" @click="runSftpMenuAction('copyPath')">{{ t('sftp.copyPath') }}</button>
@@ -599,6 +719,22 @@
           </button>
         </template>
       </div>
+      <div
+        v-if="termContextMenu.visible"
+        class="sftp-context-menu terminal-context-menu"
+        :style="{ left: `${termContextMenu.x}px`, top: `${termContextMenu.y}px` }"
+        role="menu"
+        @contextmenu.prevent
+      >
+        <button type="button" role="menuitem" :disabled="!termContextMenu.hasSelection" @click="runTerminalContextAction('copy')">{{ t('terminal.ctxCopy') }}</button>
+        <button type="button" role="menuitem" :disabled="!connected" @click="runTerminalContextAction('paste')">{{ t('terminal.ctxPaste') }}</button>
+        <button type="button" role="menuitem" @click="runTerminalContextAction('selectAll')">{{ t('terminal.ctxSelectAll') }}</button>
+        <span class="sftp-context-separator" />
+        <button type="button" role="menuitem" @click="runTerminalContextAction('search')">{{ t('terminal.ctxSearch') }}</button>
+        <button type="button" role="menuitem" @click="runTerminalContextAction('clear')">{{ t('terminal.ctxClear') }}</button>
+        <span class="sftp-context-separator" />
+        <button type="button" role="menuitem" :disabled="!activeTab" @click="runTerminalContextAction('duplicate')">{{ t('terminal.ctxDuplicateTab') }}</button>
+      </div>
     </Teleport>
   </section>
 </template>
@@ -619,6 +755,8 @@ import {
   Download,
   FolderAdd,
   FolderOpened,
+  Hide,
+  House,
   Link,
   Minus,
   Plus,
@@ -627,8 +765,10 @@ import {
   Search,
   Setting,
   SwitchButton,
+  Tickets,
   Upload,
-  UploadFilled
+  UploadFilled,
+  View
 } from '@element-plus/icons-vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -670,6 +810,8 @@ const SERVER_HEIGHT_KEY = 'chemssh-launcher.terminal-server-height'
 const SERVER_COLLAPSED_KEY = 'chemssh-launcher.terminal-server-collapsed'
 const SFTP_SYNC_KEY = 'chemssh-launcher.terminal-sftp-sync'
 const SFTP_SORT_KEY = 'chemssh-launcher.terminal-sftp-sort'
+const SFTP_SHOW_HIDDEN_KEY = 'chemssh-launcher.sftp-show-hidden'
+const TERMINAL_SNIPPETS_KEY = 'chemssh-launcher.terminal-snippets'
 const SIDEBAR_WIDTH_DEFAULT = 280
 const SIDEBAR_WIDTH_MIN = 172
 const SIDEBAR_WIDTH_MAX = 640
@@ -734,6 +876,7 @@ interface TerminalTab {
   x11Error: string
   uploading: boolean
   uploadPercent: number
+  hasActivity: boolean
   sftp: TerminalSftpPanel
 }
 
@@ -781,13 +924,98 @@ const searchQuery = ref('')
 const searchResultCount = ref(0)
 const searchResultIndex = ref(-1)
 const searchInputRef = ref<HTMLInputElement | null>(null)
-const displaySettings = reactive({ fontSize: 13, scrollback: 5000 })
+const displaySettings = reactive({
+  fontSize: 13,
+  scrollback: 5000,
+  fontFamily: '',
+  copyOnSelect: false,
+  rightClickPaste: false
+})
+const DEFAULT_TERMINAL_FONT_FAMILY = 'Consolas, "Cascadia Mono", "SFMono-Regular", Menlo, monospace'
+const TERMINAL_FONT_OPTIONS: Array<{ value: string; label?: string; labelKey?: Parameters<typeof t>[0] }> = [
+  { value: '', labelKey: 'terminal.fontDefault' },
+  { value: '"Cascadia Mono", Consolas, monospace', label: 'Cascadia Mono' },
+  { value: '"JetBrains Mono", Consolas, monospace', label: 'JetBrains Mono' },
+  { value: '"Fira Code", Consolas, monospace', label: 'Fira Code' },
+  { value: 'Consolas, monospace', label: 'Consolas' },
+  { value: '"SFMono-Regular", Menlo, monospace', label: 'SF Mono / Menlo' },
+]
+const termContextMenu = reactive({ visible: false, x: 0, y: 0, hasSelection: false })
+interface TerminalSnippet {
+  id: string
+  name: string
+  command: string
+}
+const DEFAULT_SNIPPETS: TerminalSnippet[] = [
+  { id: 'builtin-gpu', name: 'GPU status', command: 'nvidia-smi' },
+  { id: 'builtin-squeue', name: 'Slurm queue', command: 'squeue -u $USER' },
+  { id: 'builtin-disk', name: 'Disk usage', command: 'df -h' },
+  { id: 'builtin-htop', name: 'Processes', command: 'top -bn1 | head -n 20' },
+]
+function loadSnippets(): TerminalSnippet[] {
+  try {
+    const raw = localStorage.getItem(TERMINAL_SNIPPETS_KEY)
+    if (!raw) return [...DEFAULT_SNIPPETS]
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return parsed.filter(item => item && typeof item.command === 'string' && item.command.trim()).map(item => ({
+        id: String(item.id || `${Date.now()}-${Math.random()}`),
+        name: String(item.name || item.command),
+        command: String(item.command),
+      }))
+    }
+  } catch {
+    // ignore corrupt snippets
+  }
+  return [...DEFAULT_SNIPPETS]
+}
+const snippets = ref<TerminalSnippet[]>(loadSnippets())
+const newSnippetName = ref('')
+const newSnippetCommand = ref('')
+function persistSnippets() {
+  try {
+    localStorage.setItem(TERMINAL_SNIPPETS_KEY, JSON.stringify(snippets.value))
+  } catch {
+    // ignore storage errors
+  }
+}
+function addSnippet() {
+  const command = newSnippetCommand.value.trim()
+  if (!command) return
+  const name = newSnippetName.value.trim() || command.slice(0, 24)
+  snippets.value.push({ id: `snip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name, command })
+  newSnippetName.value = ''
+  newSnippetCommand.value = ''
+  persistSnippets()
+}
+function deleteSnippet(id: string) {
+  snippets.value = snippets.value.filter(item => item.id !== id)
+  persistSnippets()
+}
+function sendSnippet(item: TerminalSnippet) {
+  const tab = activeTab.value
+  const runtime = runtimeFor(tab)
+  if (!tab || !runtime || tab.status !== 'connected' || !runtime.sessionID) return
+  runtime.pendingInput += `${item.command}\r`
+  if (!runtime.pendingCd) void flushInput(tab)
+  runtime.term.focus()
+}
 const tabMenu = reactive({ visible: false, x: 0, y: 0, tabID: '' })
 const profileMenu = reactive({ visible: false, x: 0, y: 0, profileID: '' })
 const tabDrag = reactive({ active: false, tabID: '', targetID: '', position: 'before' as 'before' | 'after' })
 const sidebarWidth = ref(readSidebarWidth())
+const sidebarResizing = ref(false)
+let sidebarResizeCleanup: (() => void) | null = null
+let fitRafId: number | null = null
 const serverSectionCollapsed = ref(readStoredFlag(SERVER_COLLAPSED_KEY))
 const sftpSyncPreferred = ref(readStoredFlag(SFTP_SYNC_KEY))
+const sftpShowHidden = ref(readStoredFlag(SFTP_SHOW_HIDDEN_KEY))
+const sftpFilterQuery = ref('')
+const sftpListRef = ref<HTMLElement | null>(null)
+const sftpScrollTop = ref(0)
+const sftpViewportHeight = ref(420)
+const SFTP_VIRTUAL_ROW_HEIGHT = 28
+const SFTP_VIRTUAL_OVERSCAN = 10
 
 const TERMINAL_FONT_MIN = 10
 const TERMINAL_FONT_MAX = 24
@@ -1056,7 +1284,14 @@ function formatSftpTime(raw?: string): string {
 }
 
 const sortedSftpEntries = computed<FileEntry[]>(() => {
-  const entries = sftpEntries.value
+  let entries = sftpEntries.value
+  if (!sftpShowHidden.value) {
+    entries = entries.filter(entry => !entry.name.startsWith('.'))
+  }
+  const filter = sftpFilterQuery.value.trim().toLowerCase()
+  if (filter) {
+    entries = entries.filter(entry => entry.name.toLowerCase().includes(filter))
+  }
   const field = sftpSortBy.value
   const factor = sftpSortDir.value === 'asc' ? 1 : -1
   return [...entries].sort((left, right) => {
@@ -1074,11 +1309,61 @@ const sortedSftpEntries = computed<FileEntry[]>(() => {
   })
 })
 
+const sftpVirtualRange = computed(() => {
+  const total = sortedSftpEntries.value.length
+  if (total <= 120) return { start: 0, end: total }
+  const start = Math.max(0, Math.floor(sftpScrollTop.value / SFTP_VIRTUAL_ROW_HEIGHT) - SFTP_VIRTUAL_OVERSCAN)
+  const visibleCount = Math.ceil(Math.max(240, sftpViewportHeight.value) / SFTP_VIRTUAL_ROW_HEIGHT) + SFTP_VIRTUAL_OVERSCAN * 2
+  const end = Math.min(total, start + visibleCount)
+  return { start, end }
+})
+
+const virtualSftpEntries = computed(() => {
+  const list = sortedSftpEntries.value
+  const { start, end } = sftpVirtualRange.value
+  const slice: Array<{ entry: FileEntry; index: number }> = []
+  for (let i = start; i < end; i += 1) {
+    slice.push({ entry: list[i], index: i })
+  }
+  return slice
+})
+
+const sftpTopSpacer = computed(() => sftpVirtualRange.value.start * SFTP_VIRTUAL_ROW_HEIGHT)
+const sftpBottomSpacer = computed(() =>
+  Math.max(0, sortedSftpEntries.value.length - sftpVirtualRange.value.end) * SFTP_VIRTUAL_ROW_HEIGHT
+)
+
+function handleSftpListScroll() {
+  const el = sftpListRef.value
+  if (!el) return
+  sftpScrollTop.value = el.scrollTop
+  if (el.clientHeight > 0) sftpViewportHeight.value = el.clientHeight
+}
+
+function toggleSftpHidden() {
+  sftpShowHidden.value = !sftpShowHidden.value
+  persistFlag(SFTP_SHOW_HIDDEN_KEY, sftpShowHidden.value)
+  if (!sftpShowHidden.value && activeTab.value) {
+    const tab = activeTab.value
+    const visibleSet = new Set(sortedSftpEntries.value.map(entry => sftpEntryPath(tab, entry)))
+    tab.sftp.selectedPaths = tab.sftp.selectedPaths.filter(path => visibleSet.has(path))
+    if (tab.sftp.anchorPath && !visibleSet.has(tab.sftp.anchorPath)) {
+      tab.sftp.anchorPath = tab.sftp.selectedPaths[0] || ''
+    }
+  }
+}
+
+function goSftpHome() {
+  const tab = activeTab.value
+  if (!tab || !tab.sftp.open) return
+  void navigateSftpPanel(tab, '.')
+}
+
 const sftpSelectedEntries = computed<FileEntry[]>(() => {
   const tab = activeTab.value
   if (!tab?.sftp.open || tab.sftp.selectedPaths.length === 0) return []
   const selectedSet = new Set(tab.sftp.selectedPaths)
-  return tab.sftp.entries.filter(entry => selectedSet.has(sftpEntryPath(tab, entry)))
+  return sortedSftpEntries.value.filter(entry => selectedSet.has(sftpEntryPath(tab, entry)))
 })
 
 const sftpHasDownloadableSelection = computed(() =>
@@ -1094,7 +1379,7 @@ const sftpCanExtractSelection = computed(() => {
 })
 
 const sftpStatsText = computed(() => {
-  const entries = sftpEntries.value
+  const entries = sortedSftpEntries.value
   const totalCount = entries.length
   const selected = sftpSelectedEntries.value
   if (selected.length > 0) {
@@ -1203,18 +1488,47 @@ function toggleServerSection() {
 }
 
 function beginSidebarResize(event: MouseEvent) {
+  if (sidebarResizeCleanup) {
+    sidebarResizeCleanup()
+    sidebarResizeCleanup = null
+  }
   const startX = event.clientX
   const startWidth = sidebarWidth.value
+  let pendingWidth = startWidth
+  let moveRafId: number | null = null
   const previousCursor = document.body.style.cursor
+  sidebarResizing.value = true
   document.body.style.cursor = 'col-resize'
   document.body.style.userSelect = 'none'
-  const handleMove = (move: MouseEvent) => {
-    const next = Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, startWidth + move.clientX - startX))
-    sidebarWidth.value = Math.round(next)
+
+  const flushWidth = () => {
+    moveRafId = null
+    if (sidebarWidth.value !== pendingWidth) {
+      sidebarWidth.value = pendingWidth
+    }
   }
-  const handleUp = () => {
+
+  const handleMove = (move: MouseEvent) => {
+    const next = Math.round(
+      Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, startWidth + move.clientX - startX))
+    )
+    pendingWidth = next
+    if (moveRafId === null) {
+      moveRafId = window.requestAnimationFrame(flushWidth)
+    }
+  }
+
+  const finish = () => {
+    if (moveRafId !== null) {
+      window.cancelAnimationFrame(moveRafId)
+      moveRafId = null
+    }
+    sidebarWidth.value = pendingWidth
     window.removeEventListener('mousemove', handleMove)
-    window.removeEventListener('mouseup', handleUp)
+    window.removeEventListener('mouseup', finish)
+    window.removeEventListener('blur', finish)
+    sidebarResizeCleanup = null
+    sidebarResizing.value = false
     document.body.style.cursor = previousCursor
     document.body.style.userSelect = ''
     try {
@@ -1222,10 +1536,27 @@ function beginSidebarResize(event: MouseEvent) {
     } catch {
       // Width persistence is best-effort.
     }
-    fitTerminal(activeTab.value)
+    void nextTick(() => {
+      fitTerminal(activeTab.value)
+    })
   }
+
+  sidebarResizeCleanup = () => {
+    if (moveRafId !== null) {
+      window.cancelAnimationFrame(moveRafId)
+      moveRafId = null
+    }
+    window.removeEventListener('mousemove', handleMove)
+    window.removeEventListener('mouseup', finish)
+    window.removeEventListener('blur', finish)
+    sidebarResizing.value = false
+    document.body.style.cursor = previousCursor
+    document.body.style.userSelect = ''
+  }
+
   window.addEventListener('mousemove', handleMove)
-  window.addEventListener('mouseup', handleUp)
+  window.addEventListener('mouseup', finish)
+  window.addEventListener('blur', finish)
 }
 
 function beginServerSplitResize(event: MouseEvent) {
@@ -1338,8 +1669,41 @@ function handleSftpListKeydown(event: KeyboardEvent) {
   if (!tab?.sftp.open) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
     event.preventDefault()
-    tab.sftp.selectedPaths = tab.sftp.entries.map(item => sftpEntryPath(tab, item))
+    tab.sftp.selectedPaths = sortedSftpEntries.value.map(item => sftpEntryPath(tab, item))
     tab.sftp.anchorPath = tab.sftp.selectedPaths[0] || ''
+    return
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    const list = sortedSftpEntries.value
+    if (!list.length) return
+    event.preventDefault()
+    const currentPath = tab.sftp.selectedPaths[tab.sftp.selectedPaths.length - 1] || tab.sftp.anchorPath
+    const currentIdx = list.findIndex(item => sftpEntryPath(tab, item) === currentPath)
+    const nextIdx = event.key === 'ArrowDown'
+      ? Math.min(list.length - 1, currentIdx < 0 ? 0 : currentIdx + 1)
+      : Math.max(0, currentIdx < 0 ? list.length - 1 : currentIdx - 1)
+    const nextPath = sftpEntryPath(tab, list[nextIdx])
+    tab.sftp.selectedPaths = [nextPath]
+    tab.sftp.anchorPath = nextPath
+    const el = sftpListRef.value
+    if (el) {
+      const top = nextIdx * SFTP_VIRTUAL_ROW_HEIGHT
+      if (top < el.scrollTop) el.scrollTop = top
+      else if (top + SFTP_VIRTUAL_ROW_HEIGHT > el.scrollTop + el.clientHeight) {
+        el.scrollTop = Math.max(0, top + SFTP_VIRTUAL_ROW_HEIGHT - el.clientHeight)
+      }
+      sftpScrollTop.value = el.scrollTop
+    }
+    return
+  }
+  if (event.key === 'F2' && sftpSelectedEntries.value.length === 1) {
+    event.preventDefault()
+    void renameSftpSelection()
+    return
+  }
+  if (event.key === 'Backspace' && sftpParentPath.value) {
+    event.preventDefault()
+    openSftpParent()
     return
   }
   if (event.key === 'Escape') {
@@ -1950,7 +2314,7 @@ async function extractSftpSelection() {
 }
 
 function runSftpMenuAction(
-  action: 'open' | 'download' | 'newFile' | 'newFolder' | 'rename' | 'copyPath' | 'extract' | 'delete'
+  action: 'open' | 'download' | 'newFile' | 'newFolder' | 'uploadFiles' | 'uploadFolder' | 'rename' | 'copyPath' | 'extract' | 'delete'
 ) {
   closeSftpContextMenu()
   switch (action) {
@@ -1965,6 +2329,12 @@ function runSftpMenuAction(
       break
     case 'newFolder':
       void createSftpFolder()
+      break
+    case 'uploadFiles':
+      triggerSftpUpload('files')
+      break
+    case 'uploadFolder':
+      triggerSftpUpload('folder')
       break
     case 'rename':
       void renameSftpSelection()
@@ -2030,6 +2400,11 @@ async function loadSftpPanel(
     const previous = state.loadedPath
     state.path = data.path || target
     state.loadedPath = state.path
+    if (previous && previous !== state.loadedPath) {
+      sftpFilterQuery.value = ''
+      sftpScrollTop.value = 0
+      if (sftpListRef.value) sftpListRef.value.scrollTop = 0
+    }
     state.entries = sortSftpEntries(data.entries || [])
     const validPaths = new Set(state.entries.map(item => sftpEntryPath(tab, item)))
     state.selectedPaths = state.selectedPaths.filter(item => validPaths.has(item))
@@ -2598,7 +2973,10 @@ function consumeTerminalOutput(tab: TerminalTab, data: string) {
   if (!runtime.controlBuffer && !data.includes('\x1b]') && !data.endsWith('\x1b')) {
     if (!data) return
     const filtered = filterZmodem(tab, data)
-    if (filtered) runtime.term.write(preserveHistory(tab, filtered))
+    if (filtered) {
+      if (tab.id !== activeTabID.value) tab.hasActivity = true
+      runtime.term.write(preserveHistory(tab, filtered))
+    }
     return
   }
   const text = runtime.controlBuffer + data
@@ -2642,30 +3020,56 @@ function consumeTerminalOutput(tab: TerminalTab, data: string) {
   }
   if (!visible) return
   const filtered = filterZmodem(tab, visible)
-  if (filtered) runtime.term.write(preserveHistory(tab, filtered))
+  if (filtered) {
+    if (tab.id !== activeTabID.value) tab.hasActivity = true
+    runtime.term.write(preserveHistory(tab, filtered))
+  }
 }
 
 function fitTerminal(tab: TerminalTab | null) {
   if (!props.active || !tab || tab.id !== activeTabID.value) return
+  if (sidebarResizing.value) return
   const runtime = runtimeFor(tab)
   const host = hosts.get(tab.id)
   if (!runtime || !host) return
   if (host.clientWidth <= 0 || host.clientHeight <= 0) return
   try {
-    runtime.fitAddon.fit()
+    const proposed = runtime.fitAddon.proposeDimensions()
+    if (!proposed || proposed.cols !== runtime.term.cols || proposed.rows !== runtime.term.rows) {
+      runtime.fitAddon.fit()
+    }
     // fit() only emits onResize when the grid changed, so a PTY that drifted
     // out of sync would otherwise stay wrong until the next window resize.
-    scheduleResize(tab)
+    if (runtime.term.cols !== runtime.lastCols || runtime.term.rows !== runtime.lastRows) {
+      scheduleResize(tab)
+    }
   } catch {
     // The terminal can be transiently unmeasurable while the view is switching.
   }
 }
 
+function scheduleFitActiveTerminal() {
+  if (sidebarResizing.value || fitRafId !== null) return
+  fitRafId = window.requestAnimationFrame(() => {
+    fitRafId = null
+    if (!sidebarResizing.value) fitTerminal(activeTab.value)
+  })
+}
+
 async function loadDisplaySettings() {
   try {
-    const settings = await api<{ terminal_font_size?: number; terminal_scrollback?: number }>('/api/ui-settings')
+    const settings = await api<{
+      terminal_font_size?: number
+      terminal_scrollback?: number
+      terminal_font_family?: string
+      terminal_copy_on_select?: boolean
+      terminal_right_click_paste?: boolean
+    }>('/api/ui-settings')
     if (typeof settings.terminal_font_size === 'number') displaySettings.fontSize = settings.terminal_font_size
     if (typeof settings.terminal_scrollback === 'number') displaySettings.scrollback = settings.terminal_scrollback
+    if (typeof settings.terminal_font_family === 'string') displaySettings.fontFamily = settings.terminal_font_family
+    if (typeof settings.terminal_copy_on_select === 'boolean') displaySettings.copyOnSelect = settings.terminal_copy_on_select
+    if (typeof settings.terminal_right_click_paste === 'boolean') displaySettings.rightClickPaste = settings.terminal_right_click_paste
   } catch {
     // Local defaults keep the terminal usable if the settings endpoint is unavailable.
   }
@@ -2675,21 +3079,116 @@ function persistDisplaySettings() {
   if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer)
   settingsSaveTimer = window.setTimeout(() => {
     settingsSaveTimer = null
-    postJSON('/api/ui-settings', {
-      terminal_font_size: displaySettings.fontSize,
-      terminal_scrollback: displaySettings.scrollback
-    }).catch(() => ElMessage.error(t('terminal.settingsSaveFailed')))
+    void api<Record<string, unknown>>('/api/ui-settings')
+      .catch(() => ({}))
+      .then(currentSettings =>
+        postJSON('/api/ui-settings', {
+          ...currentSettings,
+          terminal_font_size: displaySettings.fontSize,
+          terminal_scrollback: displaySettings.scrollback,
+          terminal_font_family: displaySettings.fontFamily,
+          terminal_copy_on_select: displaySettings.copyOnSelect,
+          terminal_right_click_paste: displaySettings.rightClickPaste,
+        })
+      )
+      .catch(() => ElMessage.error(t('terminal.settingsSaveFailed')))
   }, 300)
 }
 
 function applyDisplaySettings() {
+  const effectiveFont = displaySettings.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY
   for (const runtime of runtimes.values()) {
     if (runtime.disposed) continue
     runtime.term.options.fontSize = displaySettings.fontSize
     runtime.term.options.scrollback = displaySettings.scrollback
+    runtime.term.options.fontFamily = effectiveFont
   }
   fitTerminal(activeTab.value)
   if (searchVisible.value) runSearch(false)
+}
+
+function applyDisplayAndPersist() {
+  applyDisplaySettings()
+  persistDisplaySettings()
+}
+
+function resetFontSize() {
+  if (displaySettings.fontSize === 13) return
+  displaySettings.fontSize = 13
+  applyDisplaySettings()
+  persistDisplaySettings()
+}
+
+function closeTermContextMenu() {
+  termContextMenu.visible = false
+}
+
+function handleTerminalContextMenu(event: MouseEvent) {
+  const runtime = runtimeFor(activeTab.value)
+  if (!runtime) return
+  const selection = runtime.term.getSelection() || String(window.getSelection() || '')
+  if (displaySettings.rightClickPaste) {
+    closeTermContextMenu()
+    if (selection) {
+      void copyTextToClipboard(selection)
+      runtime.term.clearSelection()
+    } else if (connected.value) {
+      navigator.clipboard.readText().then(text => {
+        if (text) runtime.term.paste(text)
+      }).catch(() => undefined)
+    }
+    return
+  }
+  const menuW = 176
+  const menuH = 220
+  termContextMenu.x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuW - 8))
+  termContextMenu.y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuH - 8))
+  termContextMenu.hasSelection = Boolean(selection)
+  termContextMenu.visible = true
+}
+
+function runTerminalContextAction(action: 'copy' | 'paste' | 'selectAll' | 'clear' | 'search' | 'duplicate') {
+  closeTermContextMenu()
+  const runtime = runtimeFor(activeTab.value)
+  if (!runtime) return
+  switch (action) {
+    case 'copy': {
+      const text = runtime.term.getSelection() || String(window.getSelection() || '')
+      if (text) void copyTextToClipboard(text)
+      break
+    }
+    case 'paste':
+      navigator.clipboard.readText().then(text => {
+        if (text) runtime.term.paste(text)
+      }).catch(() => undefined)
+      break
+    case 'selectAll':
+      runtime.term.selectAll()
+      break
+    case 'clear':
+      clearActiveTab()
+      break
+    case 'search':
+      openSearch()
+      break
+    case 'duplicate':
+      if (activeTab.value) void duplicateTab(activeTab.value)
+      break
+  }
+  runtime.term.focus()
+}
+
+function handleTerminalWheel(event: WheelEvent) {
+  if (!(event.ctrlKey || event.metaKey)) return
+  event.preventDefault()
+  adjustFontSize(event.deltaY < 0 ? 1 : -1)
+}
+
+function handleTermMenuDismiss(event: MouseEvent) {
+  if (!termContextMenu.visible) return
+  const target = event.target
+  if (target instanceof HTMLElement && target.closest('.terminal-context-menu')) return
+  closeTermContextMenu()
 }
 
 function adjustFontSize(delta: number) {
@@ -2765,6 +3264,46 @@ function handleTerminalShortcut(event: KeyboardEvent) {
     event.preventDefault()
     event.stopPropagation()
     closeSearch()
+    return
+  }
+  if (event.key === 'Escape' && termContextMenu.visible) {
+    event.preventDefault()
+    closeTermContextMenu()
+    return
+  }
+  const mod = event.ctrlKey || event.metaKey
+  if (mod && !event.altKey && !event.shiftKey) {
+    if (event.key === '=' || event.key === '+') {
+      event.preventDefault()
+      adjustFontSize(1)
+      return
+    }
+    if (event.key === '-') {
+      event.preventDefault()
+      adjustFontSize(-1)
+      return
+    }
+    if (event.key === '0') {
+      event.preventDefault()
+      resetFontSize()
+      return
+    }
+    if (event.key === 'PageUp' || event.key === 'PageDown') {
+      if (tabs.value.length > 1) {
+        event.preventDefault()
+        const idx = tabs.value.findIndex(item => item.id === activeTabID.value)
+        const delta = event.key === 'PageDown' ? 1 : -1
+        const next = tabs.value[(Math.max(0, idx) + delta + tabs.value.length) % tabs.value.length]
+        if (next) void activateTab(next.id)
+      }
+      return
+    }
+  }
+  if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 't') {
+    event.preventDefault()
+    event.stopPropagation()
+    void createTab()
+    return
   }
 }
 
@@ -2944,7 +3483,7 @@ async function ensureRuntime(tab: TerminalTab) {
   const term = new Terminal({
     allowProposedApi: true,
     cursorBlink: true,
-    fontFamily: 'Consolas, "Cascadia Mono", "SFMono-Regular", Menlo, monospace',
+    fontFamily: displaySettings.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
     fontSize: displaySettings.fontSize,
     lineHeight: 1.2,
     scrollback: displaySettings.scrollback,
@@ -3007,6 +3546,11 @@ async function ensureRuntime(tab: TerminalTab) {
     if (!alt) term.scrollToBottom()
   })
   installAltScreenWheel(term, host)
+  term.onSelectionChange(() => {
+    if (!displaySettings.copyOnSelect) return
+    const selected = term.getSelection()
+    if (selected) void copyTextToClipboard(selected)
+  })
   term.attachCustomKeyEventHandler(event => handleTerminalClipboardKey(term, event))
   searchAddon.onDidChangeResults(result => {
     if (tab.id !== activeTabID.value) return
@@ -3038,6 +3582,7 @@ async function createTab(profileID = lastProfileID || remoteProfiles.value[0]?.i
     x11Error: '',
     uploading: false,
     uploadPercent: 0,
+    hasActivity: false,
     sftp: emptySftpPanel()
   })
   tabs.value.push(tab)
@@ -3052,6 +3597,7 @@ async function createTab(profileID = lastProfileID || remoteProfiles.value[0]?.i
 
 async function activateTab(id: string) {
   const tab = tabs.value.find(item => item.id === id)
+  if (tab) tab.hasActivity = false
   if (tab?.profileID) selectedProfileID.value = tab.profileID
   if (activeTabID.value === id) return
   if (searchVisible.value) closeSearch(false)
@@ -3644,7 +4190,7 @@ function downloadPathsFromArgv(cwd: string, argv: string[]) {
       endOptions = true
       continue
     }
-    if (arg === '-e' || arg === '--escape' || arg === '-i' || arg === '--input-command') {
+    if (arg === '-i' || arg === '--input-command') {
       skipNext = true
       continue
     }
@@ -4077,7 +4623,7 @@ onMounted(async () => {
   await loadProfiles()
   await createTab(lastProfileID || remoteProfiles.value[0]?.id || '')
   if (stageRef.value) {
-    resizeObserver = new ResizeObserver(() => fitTerminal(activeTab.value))
+    resizeObserver = new ResizeObserver(() => scheduleFitActiveTerminal())
     resizeObserver.observe(stageRef.value)
   }
   document.addEventListener('click', handleTabMenuDismiss)
@@ -4087,6 +4633,7 @@ onMounted(async () => {
   window.addEventListener('keydown', handleProfileMenuKeydown)
   window.addEventListener('scroll', handleProfileMenuDismiss, true)
   document.addEventListener('pointerdown', handleSftpMenuDismiss, true)
+  document.addEventListener('click', handleTermMenuDismiss)
   window.addEventListener('keydown', handleSftpMenuKeydown)
   window.addEventListener('scroll', handleSftpMenuScroll, true)
   window.addEventListener('blur', closeSftpContextMenu)
@@ -4135,6 +4682,14 @@ onBeforeUnmount(() => {
   }
   document.removeEventListener('visibilitychange', handleTerminalVisibilityChange)
   window.removeEventListener('online', handleNetworkOnline)
+  if (fitRafId !== null) {
+    window.cancelAnimationFrame(fitRafId)
+    fitRafId = null
+  }
+  if (sidebarResizeCleanup) {
+    sidebarResizeCleanup()
+    sidebarResizeCleanup = null
+  }
   resizeObserver?.disconnect()
   resizeObserver = null
   if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer)
@@ -4146,6 +4701,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleProfileMenuKeydown)
   window.removeEventListener('scroll', handleProfileMenuDismiss, true)
   document.removeEventListener('pointerdown', handleSftpMenuDismiss, true)
+  document.removeEventListener('click', handleTermMenuDismiss)
   window.removeEventListener('keydown', handleSftpMenuKeydown)
   window.removeEventListener('scroll', handleSftpMenuScroll, true)
   window.removeEventListener('blur', closeSftpContextMenu)

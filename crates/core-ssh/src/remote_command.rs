@@ -148,6 +148,21 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// Wraps a POSIX `sh` script with `/bin/sh -c <quoted>` so SSH `exec` succeeds
+/// even when the remote login shell is non-POSIX (e.g. `fish`, `csh`, `tcsh`).
+/// Scripts already wrapped with `sh -c` or `/bin/sh -c` are left unchanged.
+pub fn wrap_posix_sh(script: &str) -> String {
+    let trimmed = script.trim_start();
+    if trimmed.starts_with("/bin/sh -c ")
+        || trimmed.starts_with("sh -c ")
+        || trimmed.starts_with("exec /bin/sh -c ")
+        || trimmed.starts_with("exec sh -c ")
+    {
+        return script.to_string();
+    }
+    format!("/bin/sh -c {}", shell_quote(script))
+}
+
 fn append_start_command_address(command: &str, host: &str, port: u16) -> String {
     let mut lines: Vec<String> = command.split('\n').map(ToString::to_string).collect();
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {

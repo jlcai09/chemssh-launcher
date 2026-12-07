@@ -25,7 +25,7 @@ pub use proxy_bridge::{
 pub use remote_command::{
     assemble_check_port_command, assemble_kill_pid_command, assemble_local_command,
     assemble_remote_command, effective_check_port_command, effective_local_start_command,
-    effective_start_command, port_warning, shell_quote,
+    effective_start_command, port_warning, shell_quote, wrap_posix_sh,
 };
 pub use shell::{
     prepare_pty_channel, PreparedPtyChannel, PtyShellSession, SendInputResult, ShellOpenOptions,
@@ -106,6 +106,17 @@ mod tests {
         assert!(set_e_pos < export_pos);
         assert!(export_pos < pre_start_pos);
         assert!(pre_start_pos < start_pos);
+    }
+
+    #[test]
+    fn wrap_posix_sh_wraps_once_and_preserves_already_wrapped_commands() {
+        let script = "set -e\necho 'hello'\n";
+        let wrapped = wrap_posix_sh(script);
+        assert!(wrapped.starts_with("/bin/sh -c '"));
+        assert!(wrapped.contains("set -e"));
+        assert_eq!(wrap_posix_sh(&wrapped), wrapped);
+        let sh_wrapped = "sh -c 'echo ok'";
+        assert_eq!(wrap_posix_sh(sh_wrapped), sh_wrapped);
     }
 
     #[test]

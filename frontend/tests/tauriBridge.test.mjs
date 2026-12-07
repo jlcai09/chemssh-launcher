@@ -617,3 +617,22 @@ test('maps compress routes without pre-locking colliding names and forwards back
     else globalThis.window = previousWindow
   }
 })
+
+test('maps port check, SSH config import, and local file picker routes to Tauri commands', () => {
+  assert.deepEqual(
+    resolveTauriCommand('/api/port-check', 'POST', { host: '127.0.0.1', port: 8888, suggest_count: 3 }),
+    { command: 'check_local_port', args: { host: '127.0.0.1', port: 8888, suggestCount: 3 } },
+  )
+  assert.deepEqual(
+    resolveTauriCommand('/api/profiles/ssh-config-candidates', 'GET'),
+    { command: 'list_ssh_config_candidates' },
+  )
+  assert.deepEqual(
+    resolveTauriCommand('/api/profiles/ssh-config-import', 'POST', { candidates: [{ name: 'hpc' }], group: 'HPC' }),
+    { command: 'import_ssh_config_candidates', args: { request: { candidates: [{ name: 'hpc' }], group: 'HPC' } } },
+  )
+  assert.deepEqual(
+    resolveTauriCommand('/api/backend/pick-file', 'POST', { title: 'Pick key', default_dir: '~/.ssh' }),
+    { command: 'pick_local_file', args: { title: 'Pick key', defaultDir: '~/.ssh' } },
+  )
+})

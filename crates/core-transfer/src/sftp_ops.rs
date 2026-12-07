@@ -127,7 +127,19 @@ pub async fn list_remote_dir(
     Ok(entries)
 }
 
+fn normalize_remote_delete_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
 pub async fn delete_remote_path(sftp: &SftpSession, path: &str) -> Result<(), TransferError> {
+    // Strip trailing '/' before lstat: POSIX lstat("link_to_dir/") dereferences
+    // the symlink into the target directory instead of inspecting the link itself.
+    let path = normalize_remote_delete_path(path);
     let lmeta = sftp
         .symlink_metadata(path)
         .await
@@ -155,7 +167,10 @@ pub async fn delete_remote_path(sftp: &SftpSession, path: &str) -> Result<(), Tr
         } else {
             format!("{base}/{name}")
         };
-        if entry.file_type().is_symlink() || !entry.metadata().is_dir() {
+        if entry.file_type().is_symlink()
+            || entry.metadata().is_symlink()
+            || !entry.metadata().is_dir()
+        {
             sftp.remove_file(&child)
                 .await
                 .map_err(|e| sftp_err(format!("remove {child}"), e))?;

@@ -43,7 +43,18 @@ pub async fn local_delete_cmd(path: String) -> Result<(), String> {
         let target = PathBuf::from(path);
         #[cfg(target_os = "windows")]
         {
-            if win_native::move_to_trash(&target).is_ok() {
+            // Never pass symlinks/reparse points to SHFileOperationW recycle bin;
+            // unlink the link itself directly so the target is never touched.
+            let trimmed = target.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            let probe = if trimmed.is_empty() {
+                target.as_path()
+            } else {
+                std::path::Path::new(&trimmed)
+            };
+            let is_symlink = std::fs::symlink_metadata(probe)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_symlink && win_native::move_to_trash(&target).is_ok() {
                 return Ok(());
             }
         }

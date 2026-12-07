@@ -91,6 +91,7 @@ import TerminalView from './views/TerminalView.vue'
 import { api, postJSON, withLauncherToken } from './api'
 import { forceCloseApp, isTauriRuntime, listenCloseRequested } from './tauriBridge'
 import { locale, t } from './i18n'
+import { cycleThemePreference } from './theme'
 
 type RouteName = 'launcher' | 'sftp' | 'backend' | 'shell' | 'terminal' | 'wait'
 
@@ -155,6 +156,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => [
   { id: 'terminal', labelKey: 'palette.openTerminal', group: 'navigate', hint: 'Ctrl+Shift+2', icon: Connection, run: () => navigateTo('/terminal') },
   { id: 'sftp', labelKey: 'palette.openSftp', group: 'navigate', hint: 'Ctrl+Shift+3', icon: FolderOpened, run: () => navigateTo('/sftp') },
   { id: 'backend', labelKey: 'palette.openBackend', group: 'navigate', hint: 'Ctrl+Shift+4', icon: Setting, run: () => navigateTo('/launcher-logs') },
+  { id: 'toggle-theme', labelKey: 'palette.toggleTheme', group: 'actions', icon: Setting, run: () => { void cycleThemePreference() } },
   { id: 'open-config-dir', labelKey: 'palette.openConfigDir', group: 'actions', icon: Folder, run: () => { void openConfigDirectory() } }
 ])
 
@@ -263,15 +265,46 @@ function handleAppShortcut(event: KeyboardEvent) {
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p') {
     event.preventDefault()
     event.stopPropagation()
-    openPalette()
+    if (embedded) {
+      window.parent.postMessage({ type: 'chemssh-shell:open-palette' }, window.location.origin)
+    } else {
+      openPalette()
+    }
     return
   }
   if (mod && event.shiftKey && !event.altKey) {
     const path = VIEW_SHORTCUT_PATHS[event.code]
-    if (!path) return
-    event.preventDefault()
-    event.stopPropagation()
-    navigateTo(path)
+    if (path) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (embedded) {
+        window.parent.postMessage({ type: 'chemssh-shell:focus-route', path }, window.location.origin)
+      } else {
+        navigateTo(path)
+      }
+      return
+    }
+  }
+  if (embedded) {
+    const inTerminal = target instanceof HTMLElement && Boolean(target.closest('.xterm'))
+    if (event.altKey && !mod && !event.shiftKey && /^Digit[1-9]$/.test(event.code)) {
+      event.preventDefault()
+      event.stopPropagation()
+      window.parent.postMessage({ type: 'chemssh-shell:select-tab-index', index: Number(event.code.slice(5)) - 1 }, window.location.origin)
+      return
+    }
+    if (event.ctrlKey && !event.altKey && event.key === 'Tab' && !inTerminal) {
+      event.preventDefault()
+      event.stopPropagation()
+      window.parent.postMessage({ type: 'chemssh-shell:cycle-tab', delta: event.shiftKey ? -1 : 1 }, window.location.origin)
+      return
+    }
+    if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
+      event.preventDefault()
+      event.stopPropagation()
+      window.parent.postMessage({ type: 'chemssh-shell:close-active-tab' }, window.location.origin)
+      return
+    }
   }
 }
 
@@ -307,13 +340,25 @@ onMounted(async () => {
       unlistenCloseRequested = await listenCloseRequested(summary => {
         if (closeConfirmOpen) return
         closeConfirmOpen = true
-        const count = Math.max(1, (summary?.active_transfers || 0) + (summary?.active_drag_jobs || 0))
+        const transfers = (summary?.active_transfers || 0) + (summary?.active_drag_jobs || 0)
+        const sessions = summary?.active_sessions || 0
+        const terminals = summary?.active_terminals || 0
+        const parts: string[] = []
+        if (transfers > 0) parts.push(t('app.closePartTransfers', { count: transfers }))
+        if (sessions > 0) parts.push(t('app.closePartSessions', { count: sessions }))
+        if (terminals > 0) parts.push(t('app.closePartTerminals', { count: terminals }))
+        const useDetailed = sessions > 0 || terminals > 0
+        const title = useDetailed ? t('app.closeConfirmActiveTitle') : t('app.closeConfirmTitle')
+        const message = useDetailed
+          ? t('app.closeConfirmActiveDetail', { details: parts.join(' / ') })
+          : t('app.closeConfirmMessage', { count: Math.max(1, transfers) })
+        const okText = useDetailed ? t('app.closeConfirmActiveOk') : t('app.closeConfirmOk')
         void ElMessageBox.confirm(
-          t('app.closeConfirmMessage', { count }),
-          t('app.closeConfirmTitle'),
+          message,
+          title,
           {
             type: 'warning',
-            confirmButtonText: t('app.closeConfirmOk'),
+            confirmButtonText: okText,
             cancelButtonText: t('app.closeConfirmCancel'),
             distinguishCancelAndClose: true
           }

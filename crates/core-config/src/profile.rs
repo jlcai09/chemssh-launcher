@@ -8,7 +8,7 @@ pub const PROFILE_KIND_LOCAL: &str = "local";
 pub const AUTH_PASSWORD: &str = "password";
 pub const AUTH_PRIVATE_KEY: &str = "private_key";
 
-pub const DEFAULT_START_COMMAND: &str = "source .venv/bin/activate\nunset PS1\nexport CONDA_CHANGEPS1=false\nexport VIRTUAL_ENV_DISABLE_PROMPT=1\nchemssh --config config.yaml";
+pub const DEFAULT_START_COMMAND: &str = "unset PS1\n.venv/bin/chemssh --config config.yaml";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -16,6 +16,8 @@ pub struct Profile {
     pub id: String,
     pub kind: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub ssh_host: String,
     pub ssh_port: u16,
     pub ssh_user: String,
@@ -43,6 +45,7 @@ impl Profile {
             id: String::new(),
             kind: PROFILE_KIND_REMOTE.to_string(),
             name: String::new(),
+            group: String::new(),
             ssh_host: String::new(),
             ssh_port: 22,
             ssh_user: String::new(),

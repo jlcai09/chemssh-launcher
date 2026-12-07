@@ -9,6 +9,10 @@ pub const LANGUAGE_SYSTEM: &str = "system";
 pub const LANGUAGE_CHINESE: &str = "zh";
 pub const LANGUAGE_ENGLISH: &str = "en";
 
+pub const THEME_SYSTEM: &str = "system";
+pub const THEME_LIGHT: &str = "light";
+pub const THEME_DARK: &str = "dark";
+
 pub const DEFAULT_TERMINAL_FONT_SIZE: u32 = 13;
 pub const MIN_TERMINAL_FONT_SIZE: u32 = 10;
 pub const MAX_TERMINAL_FONT_SIZE: u32 = 24;
@@ -20,15 +24,47 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_confirm_close_active() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    THEME_SYSTEM.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UISettings {
     pub version: u32,
     pub language: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
     pub terminal_font_size: u32,
     pub terminal_scrollback: u32,
+    #[serde(default)]
+    pub terminal_font_family: String,
+    #[serde(default)]
+    pub terminal_copy_on_select: bool,
+    #[serde(default)]
+    pub terminal_right_click_paste: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default = "default_confirm_close_active")]
+    pub confirm_close_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<WindowBounds>,
 }
 
 impl Default for UISettings {
@@ -36,9 +72,16 @@ impl Default for UISettings {
         Self {
             version: 1,
             language: LANGUAGE_SYSTEM.to_string(),
+            theme: THEME_SYSTEM.to_string(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
+            terminal_font_family: String::new(),
+            terminal_copy_on_select: false,
+            terminal_right_click_paste: false,
             auto_check_updates: true,
+            close_to_tray: false,
+            confirm_close_active: true,
+            window_bounds: None,
         }
     }
 }
@@ -48,6 +91,15 @@ pub fn normalize_ui_language(value: &str) -> Option<&'static str> {
         "" | LANGUAGE_SYSTEM => Some(LANGUAGE_SYSTEM),
         LANGUAGE_CHINESE => Some(LANGUAGE_CHINESE),
         LANGUAGE_ENGLISH => Some(LANGUAGE_ENGLISH),
+        _ => None,
+    }
+}
+
+pub fn normalize_ui_theme(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | THEME_SYSTEM => Some(THEME_SYSTEM),
+        THEME_LIGHT => Some(THEME_LIGHT),
+        THEME_DARK => Some(THEME_DARK),
         _ => None,
     }
 }
@@ -82,10 +134,15 @@ pub fn save_ui_settings_file(path: &Path, settings: &UISettings) -> Result<(), C
     let language = normalize_ui_language(&settings.language).ok_or_else(|| {
         ConfigError::InvalidSettings(format!("unsupported UI language {:?}", settings.language))
     })?;
+    let theme = normalize_ui_theme(&settings.theme).ok_or_else(|| {
+        ConfigError::InvalidSettings(format!("unsupported UI theme {:?}", settings.theme))
+    })?;
 
     let mut normalized = settings.clone();
     normalized.version = 1;
     normalized.language = language.to_string();
+    normalized.theme = theme.to_string();
+    normalized.terminal_font_family = normalized.terminal_font_family.trim().to_string();
     if normalized.terminal_font_size == 0 {
         normalized.terminal_font_size = DEFAULT_TERMINAL_FONT_SIZE;
     }
@@ -113,6 +170,10 @@ fn normalize_loaded(mut settings: UISettings) -> UISettings {
     settings.language = normalize_ui_language(&settings.language)
         .unwrap_or(LANGUAGE_SYSTEM)
         .to_string();
+    settings.theme = normalize_ui_theme(&settings.theme)
+        .unwrap_or(THEME_SYSTEM)
+        .to_string();
+    settings.terminal_font_family = settings.terminal_font_family.trim().to_string();
     settings.terminal_font_size = clamp_or_default(
         settings.terminal_font_size,
         DEFAULT_TERMINAL_FONT_SIZE,

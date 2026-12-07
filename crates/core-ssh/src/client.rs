@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::hostkey::KnownHostsVerifier;
 use crate::remote_command::{
-    assemble_check_port_command, assemble_kill_pid_command, assemble_remote_command,
+    assemble_check_port_command, assemble_kill_pid_command, assemble_remote_command, wrap_posix_sh,
 };
 use crate::shell::{
     prepare_pty_channel, PreparedPtyChannel, PtyShellSession, ShellOpenOptions, TerminalEvent,
@@ -704,7 +704,7 @@ impl SshConnection {
         profile: &Profile,
         proxy_env: &[EnvPair],
     ) -> Result<CheckPortResult, SshError> {
-        let cmd = assemble_check_port_command(profile, proxy_env);
+        let cmd = wrap_posix_sh(&assemble_check_port_command(profile, proxy_env));
         let output = self.exec_command_timeout(&cmd, CHECK_PORT_TIMEOUT).await?;
         let combined = format!("{}\n{}", output.stdout, output.stderr);
         let reusable = combined
@@ -729,12 +729,12 @@ impl SshConnection {
         ),
         SshError,
     > {
-        let cmd = assemble_remote_command(profile, proxy_env);
+        let cmd = wrap_posix_sh(&assemble_remote_command(profile, proxy_env));
         self.start_remote_process(&cmd).await
     }
 
     pub async fn stop_remote_pid(&self, pid: u32) -> Result<ExecOutput, SshError> {
-        let cmd = assemble_kill_pid_command(pid);
+        let cmd = wrap_posix_sh(&assemble_kill_pid_command(pid));
         self.exec_command_timeout(&cmd, REMOTE_KILL_TIMEOUT).await
     }
 
@@ -1030,7 +1030,8 @@ where
 {
     tokio::time::timeout(IDENTITY_FETCH_TIMEOUT, async {
         let mut req = format!(
-            "GET /api/system/identity HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/0.4.0\r\n"
+            "GET /api/system/identity HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/{}\r\n",
+            env!("CARGO_PKG_VERSION")
         );
         if let Some(tok) = token {
             let clean = tok.replace(['\r', '\n', '\0'], "");

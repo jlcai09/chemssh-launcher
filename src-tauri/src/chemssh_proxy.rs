@@ -11,7 +11,7 @@ use bytes::Bytes;
 use core_config::Profile;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
+    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_TYPE, COOKIE, HOST, LOCATION, REFERER, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -274,7 +274,12 @@ pub(crate) fn json_error(
     cookie_token: Option<&str>,
 ) -> Response<ProxyBody> {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let payload = serde_json::json!({ "error": message.into() });
+    let payload = serde_json::json!({
+        "error": {
+            "code": format!("HTTP_{}", code.as_u16()),
+            "message": message.into(),
+        }
+    });
     let mut resp = json_response(code, &payload, cookie_token);
     set_no_store(resp.headers_mut());
     resp
@@ -664,6 +669,7 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
                     upstream_resp,
                     &state.api_token,
                     &asset_prefix,
+                    &target_path,
                     &target_host,
                     target_port,
                     &profile,
@@ -862,10 +868,12 @@ fn build_upstream_request(
         .unwrap_or_else(|_| Request::new(empty_body()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transform_upstream_response(
     resp: Response<Incoming>,
     api_token: &str,
     asset_prefix: &str,
+    upstream_path: &str,
     target_host: &str,
     target_port: u16,
     profile: &Profile,
@@ -889,8 +897,15 @@ async fn transform_upstream_response(
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().contains("text/html"))
         .unwrap_or(false);
+    let is_attachment = parts
+        .headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("attachment"))
+        .unwrap_or(false);
+    let is_api_path = upstream_path.starts_with("/api/");
 
-    if !is_html {
+    if !is_html || is_attachment || is_api_path {
         let idle = if parts
             .headers
             .get(CONTENT_TYPE)
@@ -1445,6 +1460,7 @@ mod tests {
                     let first_line = req_text.lines().next().unwrap_or("");
 
                     if first_line.starts_with("GET /api/terminal/ws") {
+                        assert!(!first_line.contains("profile_id="));
                         assert!(first_line.contains("client_id=client_launcher_"));
                         assert!(first_line.contains("token=sec-tok-9"));
                         assert!(
@@ -1600,6 +1616,8 @@ mod tests {
         )
         .await;
         assert!(unauth.contains("403 Forbidden"), "{unauth}");
+        assert!(unauth.contains(r#""code":"HTTP_403""#), "{unauth}");
+        assert!(unauth.contains(r#""message":"missing launcher API token""#), "{unauth}");
 
         let outside_body = r#"{"path":"/outside-workspace-path"}"#;
         let authed_outside = raw_http_request(
@@ -1617,10 +1635,10 @@ mod tests {
             "{authed_outside}"
         );
 
-        // 4. WebSocket upgrade forwarding
+        // 4. WebSocket upgrade forwarding (with profile_id stripped before upstream)
         let mut ws_stream = TcpStream::connect(&proxy_host).await.unwrap();
         let ws_req = format!(
-            "GET /Local%20Lab/chemssh/api/terminal/ws/s1?client_id=rand_1 HTTP/1.1\r\nHost: {proxy_host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            "GET /Local%20Lab/chemssh/api/terminal/ws/s1?profile_id=local-ws&client_id=rand_1 HTTP/1.1\r\nHost: {proxy_host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         );
         ws_stream.write_all(ws_req.as_bytes()).await.unwrap();
         let mut hs_buf = [0u8; 512];
@@ -1630,6 +1648,125 @@ mod tests {
         let mut echo = [0u8; 8];
         let en = ws_stream.read(&mut echo).await.unwrap();
         assert_eq!(&echo[..en], b"PING");
+    }
+
+    #[tokio::test]
+    async fn proxy_skips_html_rewriting_for_attachments_and_api_paths() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let raw_html = r#"<html><head><script src="/assets/report.js"></script></head><body>report</body></html>"#;
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let resp = if first_line.starts_with("GET /download-attachment") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Disposition: Attachment; filename=\"report.html\"\r\nContent-Length: {}\r\n\r\n{}",
+                            raw_html.len(),
+                            raw_html
+                        )
+                    } else if first_line.starts_with("GET /api/files/download") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                            raw_html.len(),
+                            raw_html
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let mut state = AppState::new_custom(
+            dir.path().to_path_buf(),
+            dir.path().join("profiles.json"),
+            dir.path().join("settings.json"),
+            dir.path().join("cache"),
+            Arc::new(MemoryStore::new()),
+        );
+        let (listener, proxy_base) = bind_proxy_listener().unwrap();
+        state.proxy_base_url = proxy_base.clone();
+        let state = Arc::new(state);
+        let serve_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = serve_proxy_listener(listener, serve_state).await;
+        });
+
+        let mut profile = Profile::local_defaults();
+        profile.id = "local-dl".into();
+        profile.name = "Local Lab".into();
+        profile.local_host = "127.0.0.1".into();
+        profile.local_port = upstream_addr.port();
+
+        let status = SessionStatus {
+            profile_id: profile.id.clone(),
+            name: profile.name.clone(),
+            running: true,
+            forwarding: true,
+            forwarding_active: true,
+            open_seq: 1,
+            open_browser: true,
+            phase: "ready".into(),
+            url: session_proxy_url(&proxy_base, &profile, 1),
+            local_url: profile.browser_url(),
+            warnings: Vec::new(),
+            local_proxy: LocalProxyStatus::default(),
+            last_error: None,
+        };
+        let active = Arc::new(ActiveSession {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            status: Mutex::new(status),
+            backend: SessionBackend::Local {
+                profile: profile.clone(),
+                child: Mutex::new(None),
+                security_token: None,
+            },
+            stop_requested: AtomicBool::new(false),
+            remote_pid: Mutex::new(0),
+            workspace_root: Mutex::new(String::new()),
+        });
+        state
+            .sessions
+            .insert_active_for_test(profile.id.clone(), active)
+            .await;
+
+        let proxy_port: u16 = Url::parse(&proxy_base).unwrap().port().unwrap();
+        let proxy_host = format!("127.0.0.1:{proxy_port}");
+
+        for req_path in [
+            "/Local%20Lab/chemssh/download-attachment?profile_id=local-dl",
+            "/Local%20Lab/chemssh/api/files/download?path=report.html&profile_id=local-dl",
+        ] {
+            let resp = raw_http_request(
+                &proxy_host,
+                &format!(
+                    "GET {req_path} HTTP/1.1\r\nHost: {proxy_host}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(resp.contains("200 OK"), "{resp}");
+            let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+            assert_eq!(body, raw_html, "unexpected HTML rewrite for {req_path}: {resp}");
+            assert!(!resp.contains(&state.api_token), "api_token leaked for {req_path}");
+            assert!(!resp.contains("X-ChemSSH-Launcher-Token"), "script injected for {req_path}");
+            assert!(
+                !resp.to_ascii_lowercase().contains("set-cookie: chemssh_launcher_token="),
+                "token cookie set for {req_path}"
+            );
+        }
     }
 
     async fn raw_http_request(addr: &str, raw_req: &str) -> String {

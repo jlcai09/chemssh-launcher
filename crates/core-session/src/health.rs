@@ -144,7 +144,8 @@ async fn probe_http_status(
             .await
             .map_err(|e| e.to_string())?;
         let mut request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {connect_addr}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/0.4.0\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {connect_addr}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/{}\r\n",
+            env!("CARGO_PKG_VERSION")
         );
         for (name, value) in extra_headers {
             let clean_name: String = name

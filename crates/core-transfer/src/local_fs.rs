@@ -154,7 +154,22 @@ pub fn local_rename(from: &Path, to: &Path) -> Result<(), TransferError> {
     Ok(())
 }
 
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path.to_path_buf();
+    }
+    // Preserve Windows drive root such as "C:\" or "C:/".
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    PathBuf::from(trimmed)
+}
+
 pub fn local_delete(path: &Path) -> Result<(), TransferError> {
+    let normalized = strip_trailing_separators(path);
+    let path = normalized.as_path();
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         fs::remove_file(path).or_else(|_| fs::remove_dir(path))?;
@@ -228,8 +243,25 @@ mod tests {
         assert!(!broken.is_dir);
         assert!(broken.link_broken);
 
-        // Deleting a directory symlink removes only the link, leaving target_dir intact.
-        local_delete(&dir.path().join("link_to_dir")).unwrap();
+        // Deleting a directory symlink (even with a trailing slash) removes only the link, leaving target_dir intact.
+        let inner_file = target_dir.join("keep.txt");
+        fs::write(&inner_file, b"important").unwrap();
+        let trailing = PathBuf::from(format!("{}/", dir.path().join("link_to_dir").display()));
+        local_delete(&trailing).unwrap();
         assert!(target_dir.exists());
+        assert!(inner_file.exists());
+        assert!(fs::symlink_metadata(dir.path().join("link_to_dir")).is_err());
+
+        // Deleting a file symlink leaves target_file intact.
+        local_delete(&dir.path().join("link_to_file")).unwrap();
+        assert!(target_file.exists());
+        assert!(fs::symlink_metadata(dir.path().join("link_to_file")).is_err());
+
+        // Renaming and deleting a dangling symlink operates on the link itself without error.
+        let renamed_broken = dir.path().join("broken_link_renamed");
+        local_rename(&dir.path().join("broken_link"), &renamed_broken).unwrap();
+        assert!(fs::symlink_metadata(&renamed_broken).is_ok());
+        local_delete(&renamed_broken).unwrap();
+        assert!(fs::symlink_metadata(&renamed_broken).is_err());
     }
 }

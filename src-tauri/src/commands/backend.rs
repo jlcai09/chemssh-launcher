@@ -139,8 +139,13 @@ pub fn get_ui_settings(state: State<'_, AppState>) -> Result<UISettings, String>
 #[tauri::command]
 pub fn save_ui_settings(
     state: State<'_, AppState>,
-    settings: UISettings,
+    mut settings: UISettings,
 ) -> Result<UISettings, String> {
+    if settings.window_bounds.is_none() {
+        if let Ok(existing) = load_ui_settings_file(&state.settings_path) {
+            settings.window_bounds = existing.window_bounds;
+        }
+    }
     save_ui_settings_file(&state.settings_path, &settings).map_err(|e| e.to_string())?;
     load_ui_settings_file(&state.settings_path).map_err(|e| e.to_string())
 }
@@ -282,4 +287,54 @@ pub async fn close_downloads_panel(app: AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     let _ = &app;
     Ok(())
+}
+
+/// Opens a native file-selection dialog (e.g. for SSH private keys or XAuthority files).
+#[tauri::command]
+pub async fn pick_local_file(
+    app: AppHandle,
+    title: Option<String>,
+    default_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+        builder = builder.set_title(t);
+    }
+    if let Some(dir) = default_dir.filter(|s| !s.trim().is_empty()) {
+        let expanded = expand_tilde_path(&dir);
+        if expanded.is_dir() {
+            builder = builder.set_directory(expanded);
+        }
+    }
+    builder.pick_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let picked = rx
+        .await
+        .map_err(|_| "file dialog closed unexpectedly".to_owned())?;
+    picked
+        .map(|path| {
+            path.into_path()
+                .map_err(|e| e.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "selected path must be valid UTF-8".to_owned())
+        })
+        .transpose()
+}
+
+fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home_path = std::path::PathBuf::from(home);
+            if raw == "~" {
+                return home_path;
+            }
+            return home_path.join(&raw[2..]);
+        }
+    }
+    std::path::PathBuf::from(raw)
 }

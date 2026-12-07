@@ -15,6 +15,10 @@
               <el-segmented :model-value="languagePreference" :options="languageOptions" @change="changeLanguage" />
             </div>
             <div class="backend-row backend-language-row">
+              <span>{{ t('backend.theme') }}</span>
+              <el-segmented :model-value="themePreference" :options="themeOptions" @change="changeTheme" />
+            </div>
+            <div class="backend-row backend-language-row">
               <span>{{ t('backend.systemLanguage') }}</span>
               <code :title="detectedSystemLanguage">{{ detectedSystemLanguage || '-' }}</code>
             </div>
@@ -41,6 +45,14 @@
             <div v-if="tauriMode" class="backend-row backend-language-row">
               <span>{{ t('backend.autoCheckUpdates') }}</span>
               <el-switch :model-value="autoCheckUpdates" @change="toggleAutoCheckUpdates" />
+            </div>
+            <div v-if="tauriMode" class="backend-row backend-language-row">
+              <span>{{ t('backend.closeToTray') }}</span>
+              <el-switch :model-value="closeToTray" @change="toggleCloseToTray" />
+            </div>
+            <div v-if="tauriMode" class="backend-row backend-language-row">
+              <span>{{ t('backend.confirmCloseActive') }}</span>
+              <el-switch :model-value="confirmCloseActive" @change="toggleConfirmCloseActive" />
             </div>
           </div>
         </section>
@@ -120,7 +132,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, Download, FolderOpened, Refresh, Upload } from '@element-plus/icons-vue'
 import { api, postJSON } from '../api'
@@ -128,6 +140,7 @@ import { isTauriRuntime } from '../tauriBridge'
 import { createAutoScroll } from '../autoScroll'
 import { languagePreference, setLanguagePreference, systemLanguageTag, t } from '../i18n'
 import type { LanguagePreference } from '../i18n'
+import { setThemePreference, themePreference, type ThemePreference } from '../theme'
 
 interface CacheEntry {
   kind: string
@@ -152,6 +165,8 @@ const importInput = ref<HTMLInputElement | null>(null)
 const appVersion = ref('')
 const tauriMode = isTauriRuntime()
 const autoCheckUpdates = ref(true)
+const closeToTray = ref(false)
+const confirmCloseActive = ref(true)
 const checkingUpdate = ref(false)
 interface LauncherUpdateCheck {
   current_version: string
@@ -172,6 +187,22 @@ const languageOptions = computed(() => [
   { label: t('language.zh'), value: 'zh' },
   { label: t('language.en'), value: 'en' }
 ])
+const themeOptions = computed(() => [
+  { label: t('theme.system'), value: 'system' },
+  { label: t('theme.light'), value: 'light' },
+  { label: t('theme.dark'), value: 'dark' }
+])
+
+async function changeTheme(value: string | number | boolean) {
+  const preference = String(value)
+  if (preference !== 'system' && preference !== 'light' && preference !== 'dark') return
+  try {
+    await setThemePreference(preference as ThemePreference)
+    setNotice(t('backend.themeSaved'), 'success')
+  } catch {
+    setNotice(t('backend.themeSaveFailed'), 'error')
+  }
+}
 
 async function changeLanguage(value: string | number | boolean) {
   const preference = String(value)
@@ -216,10 +247,52 @@ async function refreshVersion() {
 async function loadUpdatePreference() {
   if (!tauriMode) return
   try {
-    const settings = await api<{ auto_check_updates?: boolean }>('/api/ui-settings')
+    const settings = await api<{
+      auto_check_updates?: boolean
+      close_to_tray?: boolean
+      confirm_close_active?: boolean
+    }>('/api/ui-settings')
     autoCheckUpdates.value = settings.auto_check_updates !== false
+    closeToTray.value = Boolean(settings.close_to_tray)
+    confirmCloseActive.value = settings.confirm_close_active !== false
   } catch {
     autoCheckUpdates.value = true
+    closeToTray.value = false
+    confirmCloseActive.value = true
+  }
+}
+
+async function toggleCloseToTray(value: string | number | boolean) {
+  const next = Boolean(value)
+  const prev = closeToTray.value
+  closeToTray.value = next
+  try {
+    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
+    await api('/api/ui-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ ...currentSettings, close_to_tray: next })
+    })
+    setNotice(t('backend.behaviorSaved'), 'success')
+  } catch {
+    closeToTray.value = prev
+    setNotice(t('backend.behaviorSaveFailed'), 'error')
+  }
+}
+
+async function toggleConfirmCloseActive(value: string | number | boolean) {
+  const next = Boolean(value)
+  const prev = confirmCloseActive.value
+  confirmCloseActive.value = next
+  try {
+    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
+    await api('/api/ui-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ ...currentSettings, confirm_close_active: next })
+    })
+    setNotice(t('backend.behaviorSaved'), 'success')
+  } catch {
+    confirmCloseActive.value = prev
+    setNotice(t('backend.behaviorSaveFailed'), 'error')
   }
 }
 
@@ -343,8 +416,21 @@ async function importProfiles(event: Event) {
   await refreshAll()
 }
 
+let refreshTimer: number | undefined
+let disposed = false
+
 onMounted(async () => {
   await Promise.all([refreshAll(), refreshVersion(), loadUpdatePreference()])
-  window.setInterval(refreshAll, 2500)
+  if (!disposed) {
+    refreshTimer = window.setInterval(refreshAll, 2500)
+  }
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  if (refreshTimer !== undefined) {
+    window.clearInterval(refreshTimer)
+    refreshTimer = undefined
+  }
 })
 </script>

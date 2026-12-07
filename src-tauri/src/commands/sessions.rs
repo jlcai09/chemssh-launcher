@@ -378,6 +378,23 @@ impl SessionManager {
         }
     }
 
+    /// Non-blocking count of currently running/starting ChemSSH sessions.
+    pub fn active_count(&self) -> usize {
+        let Ok(sessions) = self.sessions.try_lock() else {
+            return 0;
+        };
+        sessions
+            .values()
+            .filter(|session| {
+                session
+                    .status
+                    .try_lock()
+                    .map(|status| status.running)
+                    .unwrap_or(true)
+            })
+            .count()
+    }
+
     async fn ensure_log_tx(&self, profile_id: &str) -> broadcast::Sender<(u64, String)> {
         let mut txs = self.log_txs.lock().await;
         txs.entry(profile_id.to_string())
@@ -1085,6 +1102,20 @@ async fn start_local_session(
     }
 
     let local_cmd = assemble_local_command(&profile);
+    if local_cmd.trim().is_empty() {
+        let msg = "local ChemSSH is not running and no start command is configured".to_string();
+        state
+            .sessions
+            .push_log(
+                &profile.id,
+                &profile.name,
+                &state.launcher_logs,
+                format!("[error] {msg}"),
+            )
+            .await;
+        state.sessions.set_failure(&profile.id, msg.clone()).await;
+        return Err(msg);
+    }
     let mut cmd = build_local_shell_command(&local_cmd);
     if cancel.has_changed().unwrap_or(true) || state.sessions.shutting_down.load(Ordering::SeqCst) {
         return Err("session start canceled".into());
