@@ -431,6 +431,8 @@
         @dragover="handleFileDragOver"
         @dragleave="handleFileDragLeave"
         @drop="handleFileDrop"
+        @mousedown.capture="handleTerminalMouseDown"
+        @auxclick.capture="handleTerminalAuxClick"
         @contextmenu.prevent="handleTerminalContextMenu"
         @wheel="handleTerminalWheel"
       >
@@ -608,10 +610,6 @@
                 <span class="terminal-settings-label">{{ t('terminal.copyOnSelect') }}</span>
                 <el-switch v-model="displaySettings.copyOnSelect" size="small" @change="applyDisplayAndPersist" />
               </div>
-              <div class="terminal-settings-row">
-                <span class="terminal-settings-label">{{ t('terminal.rightClickPaste') }}</span>
-                <el-switch v-model="displaySettings.rightClickPaste" size="small" @change="applyDisplayAndPersist" />
-              </div>
               <div class="terminal-settings-hint">{{ t('terminal.searchShortcutHint') }}</div>
               <div class="terminal-settings-hint">{{ t('terminal.zoomHint') }}</div>
             </div>
@@ -620,11 +618,6 @@
         <div class="terminal-footer-address" :title="connectionAddress">
           {{ connectionAddress || t('terminal.noSession') }}
         </div>
-        <el-tooltip v-if="connected" :content="t('terminal.flowControlHint')" placement="top" popper-class="chemssh-passive-tooltip terminal-flow-control-tooltip" :enterable="false" :show-after="500">
-          <span class="terminal-flow-control" :class="{ 'is-pause-requested': activeTab?.flowControl === 'pause-requested' }" role="status" aria-live="polite" aria-atomic="true">
-            {{ flowControlText }}
-          </span>
-        </el-tooltip>
         <div class="terminal-status" :class="`is-${statusKind}`">
           <span class="state-dot" :class="{ running: statusKind === 'connected' }" />
           <span>{{ statusText }}</span>
@@ -777,7 +770,6 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import { api, APIError, formatBytes, joinPath, parentPath, postJSON, withLauncherToken, type FileEntry, type Profile, type ShellOpenResponse } from '../api'
 import { appEvents } from '../appEvents'
-import { nextTerminalFlowControl, type TerminalFlowControl } from '../terminalFlowControl'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
 import {
   collectDropUploadEntries,
@@ -865,7 +857,6 @@ interface TerminalTab {
   id: string
   profileID: string
   status: TerminalStatus
-  flowControl: TerminalFlowControl
   cwd: string
   // Directory the shell sat in when the session dropped, so a reconnect can
   // `cd` back into it instead of landing in the remote home.
@@ -929,8 +920,7 @@ const displaySettings = reactive({
   fontSize: 13,
   scrollback: 5000,
   fontFamily: '',
-  copyOnSelect: false,
-  rightClickPaste: false
+  copyOnSelect: false
 })
 const DEFAULT_TERMINAL_FONT_FAMILY = 'Consolas, "Cascadia Mono", "SFMono-Regular", Menlo, monospace'
 const TERMINAL_FONT_OPTIONS: Array<{ value: string; label?: string; labelKey?: Parameters<typeof t>[0] }> = [
@@ -1059,16 +1049,6 @@ const activeTab = computed(() => tabs.value.find(tab => tab.id === activeTabID.v
 const activeProfile = computed(() => remoteProfiles.value.find(profile => profile.id === activeTab.value?.profileID) || null)
 const connectionAddress = computed(() => activeProfile.value ? profileSessionURL(activeProfile.value) : '')
 const connected = computed(() => activeTab.value?.status === 'connected')
-const flowControlText = computed(() => {
-  switch (activeTab.value?.flowControl) {
-    case 'pause-requested':
-      return t('terminal.flowControlPauseSent')
-    case 'resume-requested':
-      return t('terminal.flowControlResumeSent')
-    default:
-      return t('terminal.flowControlShortcuts')
-  }
-})
 const statusKind = computed<TerminalStatus>(() => activeTab.value?.status || 'idle')
 const canReconnect = computed(() => {
   const tab = activeTab.value
@@ -2845,7 +2825,6 @@ function resetStreamState(tab: TerminalTab) {
   // continues in that directory instead of the remote home.
   if (tab.cwd) tab.resumePath = tab.cwd
   tab.cwd = ''
-  tab.flowControl = 'none'
   const runtime = runtimeFor(tab)
   if (!runtime) return
   runtime.controlBuffer = ''
@@ -3083,13 +3062,11 @@ async function loadDisplaySettings() {
       terminal_scrollback?: number
       terminal_font_family?: string
       terminal_copy_on_select?: boolean
-      terminal_right_click_paste?: boolean
     }>('/api/ui-settings')
     if (typeof settings.terminal_font_size === 'number') displaySettings.fontSize = settings.terminal_font_size
     if (typeof settings.terminal_scrollback === 'number') displaySettings.scrollback = settings.terminal_scrollback
     if (typeof settings.terminal_font_family === 'string') displaySettings.fontFamily = settings.terminal_font_family
     if (typeof settings.terminal_copy_on_select === 'boolean') displaySettings.copyOnSelect = settings.terminal_copy_on_select
-    if (typeof settings.terminal_right_click_paste === 'boolean') displaySettings.rightClickPaste = settings.terminal_right_click_paste
   } catch {
     // Local defaults keep the terminal usable if the settings endpoint is unavailable.
   }
@@ -3108,7 +3085,6 @@ function persistDisplaySettings() {
           terminal_scrollback: displaySettings.scrollback,
           terminal_font_family: displaySettings.fontFamily,
           terminal_copy_on_select: displaySettings.copyOnSelect,
-          terminal_right_click_paste: displaySettings.rightClickPaste,
         })
       )
       .catch(() => ElMessage.error(t('terminal.settingsSaveFailed')))
@@ -3143,22 +3119,35 @@ function closeTermContextMenu() {
   termContextMenu.visible = false
 }
 
+function handleTerminalMouseDown(event: MouseEvent) {
+  if (event.button !== 1) return
+  const target = event.target
+  if (target instanceof HTMLElement && target.closest('.terminal-search')) return
+  event.preventDefault()
+  event.stopPropagation()
+  closeTermContextMenu()
+  const runtime = runtimeFor(activeTab.value)
+  if (!runtime) return
+  if (connected.value) {
+    navigator.clipboard.readText().then(text => {
+      if (text) runtime.term.paste(text)
+    }).catch(() => undefined)
+  }
+  runtime.term.focus()
+}
+
+function handleTerminalAuxClick(event: MouseEvent) {
+  if (event.button !== 1) return
+  const target = event.target
+  if (target instanceof HTMLElement && target.closest('.terminal-search')) return
+  event.preventDefault()
+  event.stopPropagation()
+}
+
 function handleTerminalContextMenu(event: MouseEvent) {
   const runtime = runtimeFor(activeTab.value)
   if (!runtime) return
   const selection = runtime.term.getSelection() || String(window.getSelection() || '')
-  if (displaySettings.rightClickPaste) {
-    closeTermContextMenu()
-    if (selection) {
-      void copyTextToClipboard(selection)
-      runtime.term.clearSelection()
-    } else if (connected.value) {
-      navigator.clipboard.readText().then(text => {
-        if (text) runtime.term.paste(text)
-      }).catch(() => undefined)
-    }
-    return
-  }
   const anchorX = event.clientX
   const anchorY = event.clientY
   termContextMenu.x = Math.max(8, Math.min(anchorX, window.innerWidth - 184))
@@ -3294,6 +3283,13 @@ function handleTerminalShortcut(event: KeyboardEvent) {
   }
   const mod = event.ctrlKey || event.metaKey
   if (mod && !event.altKey && !event.shiftKey) {
+    if (event.key.toLowerCase() === 's') {
+      const target = event.target
+      if (!(target instanceof HTMLElement && target.closest('.xterm'))) {
+        event.preventDefault()
+      }
+      return
+    }
     if (event.key === '=' || event.key === '+') {
       event.preventDefault()
       adjustFontSize(1)
@@ -3679,7 +3675,6 @@ async function restoreTerminalTabs(): Promise<boolean> {
       id: `terminal-tab-${Date.now()}-${tabSeq}`,
       profileID: item.profileID,
       status: 'idle',
-      flowControl: 'none',
       cwd: '',
       resumePath: item.resumePath || '',
       wasConnected: false,
@@ -3732,7 +3727,6 @@ async function createTab(profileID = lastProfileID || remoteProfiles.value[0]?.i
     id: `terminal-tab-${Date.now()}-${tabSeq}`,
     profileID,
     status: 'idle',
-    flowControl: 'none',
     cwd: '',
     resumePath: '',
     wasConnected: false,
@@ -4413,9 +4407,7 @@ async function downloadFromShell(tab: TerminalTab, cwd: string, argv: string[]) 
 function sendTrackedInput(tab: TerminalTab, data: string) {
   const runtime = runtimeFor(tab)
   if (!runtime?.sessionID) return
-  if (appEvents.sendTerminalInput(runtime.sessionID, data)) {
-    tab.flowControl = nextTerminalFlowControl(tab.flowControl, data)
-  }
+  appEvents.sendTerminalInput(runtime.sessionID, data)
 }
 
 async function sendRawInput(tab: TerminalTab, data: string) {

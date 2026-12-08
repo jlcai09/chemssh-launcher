@@ -90,6 +90,8 @@ pub async fn prepare_pty_channel(
     let mut early_output = Vec::new();
     let pty_modes = [
         (Pty::ECHO, 1),
+        (Pty::IXON, 0),
+        (Pty::IXOFF, 0),
         (Pty::TTY_OP_ISPEED, 14400),
         (Pty::TTY_OP_OSPEED, 14400),
     ];
@@ -462,7 +464,8 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.state.last_cols.store(col_width, Ordering::SeqCst);
             let has_echo = modes.iter().any(|(m, v)| *m == Pty::ECHO && *v == 1);
-            if has_echo {
+            let ixon_disabled = modes.iter().any(|(m, v)| *m == Pty::IXON && *v == 0);
+            if has_echo && ixon_disabled {
                 self.state.saw_pty_modes.store(true, Ordering::SeqCst);
             }
             session.channel_success(channel)?;

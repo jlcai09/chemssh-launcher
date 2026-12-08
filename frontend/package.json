@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5174",
     "tauri": "tauri",
-    "test": "pnpm run test:native-drag && pnpm run test:native-downloads && pnpm run test:transfer-progress && pnpm run test:app-events && pnpm run test:terminal-flow-control && pnpm run test:tauri-bridge && pnpm run test:shell-permissions",
+    "test": "pnpm run test:native-drag && pnpm run test:native-downloads && pnpm run test:transfer-progress && pnpm run test:app-events && pnpm run test:tauri-bridge && pnpm run test:shell-permissions",
     "test:native-downloads": "node --experimental-strip-types --test tests/nativeDownloads.test.mjs",
     "test:tauri-bridge": "node --experimental-strip-types --test tests/tauriBridge.test.mjs",
     "test:native-drag": "node --experimental-strip-types --test tests/nativeDrag.test.mjs",
@@ -14,8 +14,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5174",
     "test:transfer-progress": "node --experimental-strip-types --test tests/transferProgress.test.mjs",
-    "test:app-events": "node --experimental-strip-types --test tests/appEvents.test.mjs",
-    "test:terminal-flow-control": "node --experimental-strip-types --test tests/terminalFlowControl.test.mjs"
+    "test:app-events": "node --experimental-strip-types --test tests/appEvents.test.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

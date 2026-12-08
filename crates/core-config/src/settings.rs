@@ -55,8 +55,6 @@ pub struct UISettings {
     pub terminal_font_family: String,
     #[serde(default)]
     pub terminal_copy_on_select: bool,
-    #[serde(default)]
-    pub terminal_right_click_paste: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -77,7 +75,6 @@ impl Default for UISettings {
             terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
             terminal_font_family: String::new(),
             terminal_copy_on_select: false,
-            terminal_right_click_paste: false,
             auto_check_updates: true,
             close_to_tray: false,
             confirm_close_active: true,
