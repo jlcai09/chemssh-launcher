@@ -805,6 +805,7 @@ const props = defineProps<{ active: boolean }>()
 const terminalDownloadJobs = computed(() => nativeDownloads.jobs.value.filter(job => downloadActive(job) || job.state === 'failed').slice(0, 20))
 
 const TERMINAL_PROFILE_KEY = 'chemssh-launcher.terminal-profile'
+const TERMINAL_TABS_KEY = 'chemssh-launcher.terminal-tabs.v1'
 const SIDEBAR_WIDTH_KEY = 'chemssh-launcher.terminal-sidebar-width'
 const SERVER_HEIGHT_KEY = 'chemssh-launcher.terminal-server-height'
 const SERVER_COLLAPSED_KEY = 'chemssh-launcher.terminal-server-collapsed'
@@ -1073,7 +1074,7 @@ const canReconnect = computed(() => {
   const tab = activeTab.value
   if (!tab || !tab.profileID) return false
   if (tab.status === 'connected' || tab.status === 'connecting') return false
-  return tab.wasConnected || tab.status === 'error'
+  return true
 })
 const uploading = computed(() => activeTab.value?.uploading || false)
 const uploadPercent = computed(() => activeTab.value?.uploadPercent || 0)
@@ -3583,6 +3584,143 @@ async function ensureRuntime(tab: TerminalTab) {
   return runtime
 }
 
+interface StoredTerminalTab {
+  profileID: string
+  resumePath?: string
+  sftpOpen?: boolean
+  sftpPath?: string
+}
+
+interface StoredTerminalWorkspace {
+  tabs: StoredTerminalTab[]
+  activeIndex: number
+}
+
+let terminalTabsHydrated = false
+let terminalTabsSaveTimer: number | null = null
+
+function persistTerminalTabs() {
+  if (!terminalTabsHydrated) return
+  if (terminalTabsSaveTimer !== null) {
+    window.clearTimeout(terminalTabsSaveTimer)
+    terminalTabsSaveTimer = null
+  }
+  const savedTabs: StoredTerminalTab[] = tabs.value
+    .filter(tab => Boolean(tab.profileID))
+    .slice(0, 20)
+    .map(tab => {
+      const dir = (tab.cwd || tab.resumePath || '').trim()
+      const sftpPath = (tab.sftp.path || '').trim()
+      return {
+        profileID: tab.profileID,
+        ...(dir.startsWith('/') ? { resumePath: dir } : {}),
+        ...(tab.sftp.open ? { sftpOpen: true } : {}),
+        ...(sftpPath && sftpPath !== '.' ? { sftpPath } : {}),
+      }
+    })
+  const activeIdx = Math.max(0, tabs.value.findIndex(tab => tab.id === activeTabID.value))
+  const payload: StoredTerminalWorkspace = {
+    tabs: savedTabs,
+    activeIndex: Math.min(activeIdx, Math.max(0, savedTabs.length - 1)),
+  }
+  try {
+    localStorage.setItem(TERMINAL_TABS_KEY, JSON.stringify(payload))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function schedulePersistTerminalTabs() {
+  if (!terminalTabsHydrated) return
+  if (terminalTabsSaveTimer !== null) window.clearTimeout(terminalTabsSaveTimer)
+  terminalTabsSaveTimer = window.setTimeout(() => {
+    terminalTabsSaveTimer = null
+    persistTerminalTabs()
+  }, 150)
+}
+
+function readStoredTerminalTabs(): StoredTerminalWorkspace | null {
+  try {
+    const raw = localStorage.getItem(TERMINAL_TABS_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<StoredTerminalWorkspace> | null
+    if (!parsed || !Array.isArray(parsed.tabs)) return null
+    const validProfileIDs = new Set(remoteProfiles.value.map(p => p.id))
+    const restored: StoredTerminalTab[] = []
+    for (const item of parsed.tabs.slice(0, 20)) {
+      if (!item || typeof item.profileID !== 'string' || !validProfileIDs.has(item.profileID)) continue
+      restored.push({
+        profileID: item.profileID,
+        resumePath: typeof item.resumePath === 'string' && item.resumePath.startsWith('/') ? item.resumePath : '',
+        sftpOpen: item.sftpOpen === true,
+        sftpPath: typeof item.sftpPath === 'string' ? item.sftpPath : '',
+      })
+    }
+    if (!restored.length) return null
+    const rawIdx = typeof parsed.activeIndex === 'number' && Number.isFinite(parsed.activeIndex) ? Math.floor(parsed.activeIndex) : 0
+    return {
+      tabs: restored,
+      activeIndex: Math.max(0, Math.min(rawIdx, restored.length - 1)),
+    }
+  } catch {
+    return null
+  }
+}
+
+async function restoreTerminalTabs(): Promise<boolean> {
+  const stored = readStoredTerminalTabs()
+  if (!stored) return false
+  for (const item of stored.tabs) {
+    tabSeq += 1
+    const sftp = emptySftpPanel()
+    if (item.sftpOpen) sftp.open = true
+    if (item.sftpPath) sftp.path = item.sftpPath
+    const tab = reactive<TerminalTab>({
+      id: `terminal-tab-${Date.now()}-${tabSeq}`,
+      profileID: item.profileID,
+      status: 'idle',
+      flowControl: 'none',
+      cwd: '',
+      resumePath: item.resumePath || '',
+      wasConnected: false,
+      x11Enabled: false,
+      x11Error: '',
+      uploading: false,
+      uploadPercent: 0,
+      hasActivity: false,
+      sftp,
+    })
+    tabs.value.push(tab)
+  }
+  const active = tabs.value[stored.activeIndex] || tabs.value[0]
+  if (active) {
+    activeTabID.value = active.id
+    if (active.profileID) {
+      lastProfileID = active.profileID
+      selectedProfileID.value = active.profileID
+    }
+    await ensureRuntime(active)
+    await nextTick()
+    fitTerminal(active)
+  }
+  return tabs.value.length > 0
+}
+
+watch(
+  () => ({
+    active: activeTabID.value,
+    tabs: tabs.value.map(tab => ({
+      id: tab.id,
+      profileID: tab.profileID,
+      dir: tab.cwd || tab.resumePath,
+      sftpOpen: tab.sftp.open,
+      sftpPath: tab.sftp.path,
+    })),
+  }),
+  () => schedulePersistTerminalTabs(),
+  { deep: true }
+)
+
 async function createTab(profileID = lastProfileID || remoteProfiles.value[0]?.id || '') {
   if (profileID) {
     lastProfileID = profileID
@@ -3625,6 +3763,10 @@ async function activateTab(id: string) {
   tabMenu.visible = false
   dropActive.value = false
   await nextTick()
+  if (tab && !runtimeFor(tab)) {
+    await ensureRuntime(tab)
+    await nextTick()
+  }
   const activeRuntime = runtimeFor(activeTab.value)
   if (activeRuntime) attachWebglRenderer(activeRuntime, activeTab.value ?? undefined)
   fitTerminal(activeTab.value)
@@ -4487,7 +4629,7 @@ function disconnectActiveTab() {
 async function reconnect(tab: TerminalTab) {
   if (tab.status === 'connecting' || tab.status === 'connected') return
   const dir = (tab.resumePath || tab.cwd).trim()
-  await connect(tab, dir.startsWith('/') ? dir : '', { resume: true })
+  await connect(tab, dir.startsWith('/') ? dir : '', { resume: tab.wasConnected })
 }
 
 function reconnectActiveTab() {
@@ -4641,7 +4783,12 @@ onMounted(async () => {
   }
   await loadDisplaySettings()
   await loadProfiles()
-  await createTab(lastProfileID || remoteProfiles.value[0]?.id || '')
+  const restored = await restoreTerminalTabs()
+  if (!restored) {
+    await createTab(initialProfile || lastProfileID || remoteProfiles.value[0]?.id || '')
+  }
+  terminalTabsHydrated = true
+  persistTerminalTabs()
   if (stageRef.value) {
     resizeObserver = new ResizeObserver(() => scheduleFitActiveTerminal())
     resizeObserver.observe(stageRef.value)
@@ -4684,6 +4831,7 @@ onMounted(async () => {
   }, WAKE_CLOCK_POLL_MS)
   document.addEventListener('visibilitychange', handleTerminalVisibilityChange)
   window.addEventListener('online', handleNetworkOnline)
+  window.addEventListener('beforeunload', persistTerminalTabs)
   activateCurrentTerminal()
   // The launcher's terminal button opens this page for one server, so connect
   // right away instead of landing on a tab the user still has to start.
@@ -4691,7 +4839,14 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  persistTerminalTabs()
+  terminalTabsHydrated = false
+  if (terminalTabsSaveTimer !== null) {
+    window.clearTimeout(terminalTabsSaveTimer)
+    terminalTabsSaveTimer = null
+  }
   viewDisposed = true
+  window.removeEventListener('beforeunload', persistTerminalTabs)
   if (openSyncPollTimer !== undefined) {
     window.clearInterval(openSyncPollTimer)
     openSyncPollTimer = undefined

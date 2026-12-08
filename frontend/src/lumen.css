@@ -1870,25 +1870,52 @@ body {
 }
 
 .el-message {
-  border-radius: 8px;
-  border: 0.5px solid rgba(60, 60, 67, 0.16);
-  background: rgba(255, 255, 255, 0.72);
+  --el-message-text-color: #1d1d1f;
+  --el-message-close-icon-color: #515154;
+  --el-message-close-hover-color: #1d1d1f;
+  border-radius: 10px;
+  border: 0.5px solid rgba(60, 60, 67, 0.18);
+  background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(16px) saturate(150%);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
   font-family: var(--lumen-sans);
-  font-size: calc(12px * var(--lumen-ui-scale));
+  font-size: calc(12.5px * var(--lumen-ui-scale));
   /* Toasts float over the working area; only the close button may catch input. */
   pointer-events: none;
+}
+
+.el-message .el-message__content,
+body .el-message .el-message__content {
+  color: #1d1d1f;
+  font-weight: 500;
+}
+
+body .el-message .el-message-icon--info {
+  color: #007aff;
+}
+
+body .el-message .el-message-icon--success {
+  color: #16a34a;
+}
+
+body .el-message .el-message-icon--warning {
+  color: #d97706;
+}
+
+body .el-message .el-message-icon--error {
+  color: #dc2626;
 }
 
 .el-message .el-message__closeBtn {
   pointer-events: auto;
   cursor: pointer;
+  color: #515154;
   border-radius: 50%;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .el-message .el-message__closeBtn:hover {
+  color: #1d1d1f;
   background: rgba(60, 60, 67, 0.12);
 }
 
@@ -2118,13 +2145,6 @@ body {
 .lumen-window .backend-version-row .el-tag {
   grid-column: auto;
   flex: none;
-}
-
-.lumen-window .backend-notice {
-  width: 100%;
-  box-sizing: border-box;
-  margin: 0;
-  border-radius: 10px;
 }
 
 .lumen-window .backend-log {

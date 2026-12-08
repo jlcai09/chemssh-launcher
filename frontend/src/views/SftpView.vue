@@ -1362,6 +1362,125 @@ function setFocusedPane(paneName: PaneName) {
 
 const SFTP_SHOW_HIDDEN_KEY = 'chemssh-launcher.sftp-show-hidden'
 const SFTP_BOOKMARKS_KEY = 'chemssh-launcher.sftp-bookmarks'
+const SFTP_WORKSPACE_KEY = 'chemssh-launcher.sftp-workspace.v1'
+
+interface StoredSftpTab {
+  kind: TabKind
+  path: string
+  profileID?: string
+}
+
+interface StoredSftpPane {
+  tabs: StoredSftpTab[]
+  activeIndex: number
+}
+
+interface StoredSftpWorkspace {
+  left: StoredSftpPane
+  right: StoredSftpPane
+}
+
+let workspaceHydrated = false
+let workspaceSaveTimer: number | null = null
+let viewDisposed = false
+const connectingRemoteTabIDs = new Set<string>()
+
+function persistSftpWorkspace() {
+  if (!workspaceHydrated) return
+  if (workspaceSaveTimer !== null) {
+    window.clearTimeout(workspaceSaveTimer)
+    workspaceSaveTimer = null
+  }
+  const serializePane = (paneName: PaneName): StoredSftpPane => {
+    const pane = panes[paneName]
+    const savedTabs: StoredSftpTab[] = pane.tabs.slice(0, 20).map(tab => ({
+      kind: tab.kind,
+      path: (tab.loadedPath || tab.path || (tab.kind === 'remote' ? '.' : home.value)).trim() || (tab.kind === 'remote' ? '.' : home.value),
+      ...(tab.kind === 'remote' && tab.profileID ? { profileID: tab.profileID } : {}),
+    }))
+    const activeIdx = Math.max(0, pane.tabs.findIndex(tab => tab.id === pane.active))
+    return {
+      tabs: savedTabs,
+      activeIndex: Math.min(activeIdx, Math.max(0, savedTabs.length - 1)),
+    }
+  }
+  const payload: StoredSftpWorkspace = {
+    left: serializePane('left'),
+    right: serializePane('right'),
+  }
+  try {
+    localStorage.setItem(SFTP_WORKSPACE_KEY, JSON.stringify(payload))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function schedulePersistSftpWorkspace() {
+  if (!workspaceHydrated) return
+  if (workspaceSaveTimer !== null) window.clearTimeout(workspaceSaveTimer)
+  workspaceSaveTimer = window.setTimeout(() => {
+    workspaceSaveTimer = null
+    persistSftpWorkspace()
+  }, 150)
+}
+
+function readStoredSftpWorkspace(): StoredSftpWorkspace | null {
+  try {
+    const raw = localStorage.getItem(SFTP_WORKSPACE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<StoredSftpWorkspace> | null
+    if (!parsed || typeof parsed !== 'object') return null
+    const validRemoteIDs = new Set(remoteProfiles.value.map(profile => profile.id))
+    const parsePane = (input: unknown): StoredSftpPane => {
+      const pane = input as Partial<StoredSftpPane> | null
+      if (!pane || !Array.isArray(pane.tabs)) return { tabs: [], activeIndex: 0 }
+      const tabs: StoredSftpTab[] = []
+      for (const item of pane.tabs.slice(0, 20)) {
+        if (!item || typeof item !== 'object') continue
+        const kind = item.kind === 'remote' ? 'remote' : item.kind === 'local' ? 'local' : null
+        if (!kind) continue
+        if (kind === 'remote') {
+          if (typeof item.profileID !== 'string' || !validRemoteIDs.has(item.profileID)) continue
+          tabs.push({
+            kind: 'remote',
+            profileID: item.profileID,
+            path: typeof item.path === 'string' && item.path.trim() ? item.path.trim() : '.',
+          })
+        } else {
+          tabs.push({
+            kind: 'local',
+            path: typeof item.path === 'string' && item.path.trim() ? item.path.trim() : home.value,
+          })
+        }
+      }
+      const rawIdx = typeof pane.activeIndex === 'number' && Number.isFinite(pane.activeIndex) ? Math.floor(pane.activeIndex) : 0
+      return {
+        tabs,
+        activeIndex: Math.max(0, Math.min(rawIdx, Math.max(0, tabs.length - 1))),
+      }
+    }
+    const left = parsePane(parsed.left)
+    const right = parsePane(parsed.right)
+    if (!left.tabs.length && !right.tabs.length) return null
+    return { left, right }
+  } catch {
+    return null
+  }
+}
+
+watch(
+  () => paneNames.map(paneName => ({
+    active: panes[paneName].active,
+    tabs: panes[paneName].tabs.map(tab => ({
+      id: tab.id,
+      kind: tab.kind,
+      path: tab.loadedPath || tab.path,
+      profileID: tab.profileID || '',
+    })),
+  })),
+  () => schedulePersistSftpWorkspace(),
+  { deep: true }
+)
 
 function readStoredShowHidden(): boolean {
   try {
@@ -1801,6 +1920,7 @@ watch(transferPanelMode, mode => {
 })
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
+  persistSftpWorkspace()
   const running = transferItems.value.filter(item => item.status === 'running' && !item.isGroup && !item.nativeDragOwnerID).length
   if (running <= 0) return
   const message = t('sftp.closeDuringTransfer', { count: running })
@@ -2444,17 +2564,21 @@ async function openLocalTab(paneName: PaneName, path: string) {
   await loadTab(paneName, tabByID(paneName, tab.id))
 }
 
-async function openRemoteTab(paneName: PaneName, profile: Profile, path: string) {
-  const pane = panes[paneName]
-  const tab = pendingRemoteTab(profile, path)
-  pane.tabs.push(tab)
-  pane.active = tab.id
-  pane.newMenuOpen = false
+async function connectRemoteTab(tabID: string, profile: Profile, options: { silent?: boolean } = {}) {
+  if (connectingRemoteTabIDs.has(tabID)) return
+  const initial = locateTab(tabID)
+  if (!initial || initial.tab.session) return
+  connectingRemoteTabIDs.add(tabID)
+  initial.tab.connecting = true
+  initial.tab.loading = true
+  initial.tab.title = tabLabel(initial.tab)
   log(t('sftp.logConnecting', { name: profile.name || profile.ssh_host }))
   try {
-    const session = await withHostKey<{ id: string }>('/api/sftp/connect', { id: profile.id })
-    const located = locateTab(tab.id)
-    if (!located) {
+    const session = options.silent
+      ? await postJSON<{ id: string }>('/api/sftp/connect', { id: profile.id })
+      : await withHostKey<{ id: string }>('/api/sftp/connect', { id: profile.id })
+    const located = locateTab(tabID)
+    if (viewDisposed || !located) {
       await postJSON('/api/sftp/disconnect', { session: session.id }).catch(() => undefined)
       return
     }
@@ -2464,18 +2588,34 @@ async function openRemoteTab(paneName: PaneName, profile: Profile, path: string)
       located.tab.path = located.tab.pendingPath
       located.tab.pendingPath = ''
     }
-    await loadTab(located.pane, located.tab)
+    await loadTab(located.pane, located.tab, options.silent ? { silent: true, fallbackPath: '.' } : {})
   } catch (error) {
-    const located = locateTab(tab.id)
+    if (viewDisposed) return
+    const located = locateTab(tabID)
     if (located) {
       located.tab.connecting = false
       located.tab.pendingPath = ''
       located.tab.loading = false
-      located.tab.title = t('sftp.connectionFailed', { name: profile.name || t('sftp.remote') })
+      if (!options.silent) {
+        located.tab.title = t('sftp.connectionFailed', { name: profile.name || t('sftp.remote') })
+      }
     }
-    ElMessage.error((error as Error).message)
+    if (!options.silent) {
+      ElMessage.error((error as Error).message)
+    }
     log(t('sftp.logFailed', { error: (error as Error).message }))
+  } finally {
+    connectingRemoteTabIDs.delete(tabID)
   }
+}
+
+async function openRemoteTab(paneName: PaneName, profile: Profile, path: string) {
+  const pane = panes[paneName]
+  const tab = pendingRemoteTab(profile, path)
+  pane.tabs.push(tab)
+  pane.active = tab.id
+  pane.newMenuOpen = false
+  await connectRemoteTab(tab.id, profile)
 }
 
 // A server profile launched from the launcher reuses this page: focus the pane
@@ -2736,13 +2876,25 @@ async function resolveTabPath(tab: FileTab, path: string) {
 
 const tabLoadSequence = new WeakMap<FileTab, number>()
 
-async function loadTab(paneName: PaneName, tab = activeTab(paneName), options: { recordHistory?: boolean; retried?: boolean } = {}) {
+async function loadTab(
+  paneName: PaneName,
+  tab = activeTab(paneName),
+  options: { recordHistory?: boolean; retried?: boolean; silent?: boolean; fallbackPath?: string } = {}
+) {
   if (!tab) return
   // The tab is still dialing. Listing without a session fails and used to look
-  // like the connection itself failed, so keep the request until openRemoteTab
-  // binds the session and applies it.
+  // like the connection itself failed, so keep the request until connectRemoteTab
+  // binds the session and applies it. If the tab previously failed to connect
+  // (e.g. background restore while offline), refreshing triggers a reconnect.
   if (tab.kind === 'remote' && !tab.session) {
-    if (tab.connecting) tab.pendingPath = tab.path
+    if (tab.connecting || connectingRemoteTabIDs.has(tab.id)) {
+      tab.pendingPath = tab.path
+      return
+    }
+    const profile = remoteProfiles.value.find(item => item.id === tab.profileID)
+    if (profile) {
+      await connectRemoteTab(tab.id, profile)
+    }
     return
   }
   const sequence = (tabLoadSequence.get(tab) ?? 0) + 1
@@ -2797,7 +2949,14 @@ async function loadTab(paneName: PaneName, tab = activeTab(paneName), options: {
         // 重连失败，按原始错误提示
       }
     }
-    ElMessage.error((error as Error).message)
+    if (options.fallbackPath && tab.path !== options.fallbackPath && !options.retried) {
+      tab.path = options.fallbackPath
+      await loadTab(paneName, tab, { ...options, retried: true, fallbackPath: undefined })
+      return
+    }
+    if (!options.silent) {
+      ElMessage.error((error as Error).message)
+    }
     log(t('sftp.logFailed', { error: (error as Error).message }))
   } finally {
     if (isLatest()) {
@@ -5462,25 +5621,83 @@ onMounted(async () => {
   profiles.value = await api<Profile[]>('/api/profiles')
   const homeData = await api<{ path: string }>('/api/local/home')
   home.value = homeData.path || '.'
+  const storedWorkspace = readStoredSftpWorkspace()
+  const backgroundRemoteReconnects: Array<{ tabID: string; profile: Profile; active: boolean }> = []
+  const backgroundLocalLoads: Array<{ paneName: PaneName; tab: FileTab }> = []
   paneNames.forEach(paneName => {
-    const tab = localTab(home.value)
-    panes[paneName].tabs.push(tab)
-    panes[paneName].active = tab.id
+    const storedPane = storedWorkspace?.[paneName]
+    if (storedPane && storedPane.tabs.length) {
+      storedPane.tabs.forEach((item, index) => {
+        if (item.kind === 'remote' && item.profileID) {
+          const profile = remoteProfiles.value.find(p => p.id === item.profileID)
+          if (!profile) return
+          const tab = pendingRemoteTab(profile, item.path || '.')
+          panes[paneName].tabs.push(tab)
+          backgroundRemoteReconnects.push({
+            tabID: tab.id,
+            profile,
+            active: index === storedPane.activeIndex,
+          })
+          return
+        }
+        const tab = localTab(item.path || home.value)
+        panes[paneName].tabs.push(tab)
+        if (index !== storedPane.activeIndex) {
+          backgroundLocalLoads.push({ paneName, tab })
+        }
+      })
+    }
+    if (!panes[paneName].tabs.length) {
+      const tab = localTab(home.value)
+      panes[paneName].tabs.push(tab)
+    }
+    const targetIdx = storedPane
+      ? Math.max(0, Math.min(storedPane.activeIndex, panes[paneName].tabs.length - 1))
+      : 0
+    panes[paneName].active = panes[paneName].tabs[targetIdx].id
   })
-  await refreshAll()
+  workspaceHydrated = true
+  persistSftpWorkspace()
+  // Only await active local tabs so startup is never blocked by remote SSH dialing.
+  await Promise.all(
+    paneNames.map(paneName => {
+      const tab = activeTab(paneName)
+      return tab && tab.kind === 'local'
+        ? loadTab(paneName, tab, { silent: true, fallbackPath: home.value })
+        : Promise.resolve()
+    })
+  )
   await nextTick()
   paneNames.forEach(paneName => {
     measureRowMetrics(paneName)
     updateVirtualMetrics(paneName)
   })
   updateTransferScrollbars()
-  if (requestedProfileID) await openProfileTab(requestedProfileID, requestedPath)
   if (window.parent !== window) {
     window.parent.postMessage({ type: 'chemssh-sftp:ready' }, window.location.origin)
   }
+  // Load inactive local tabs and reconnect restored remote tabs in the background.
+  for (const item of backgroundLocalLoads) {
+    void loadTab(item.paneName, tabByID(item.paneName, item.tab.id), { silent: true, fallbackPath: home.value })
+  }
+  const orderedRemoteReconnects = [
+    ...backgroundRemoteReconnects.filter(item => item.active),
+    ...backgroundRemoteReconnects.filter(item => !item.active),
+  ]
+  for (const item of orderedRemoteReconnects) {
+    void connectRemoteTab(item.tabID, item.profile, { silent: true })
+  }
+  if (requestedProfileID) void openProfileTab(requestedProfileID, requestedPath)
 })
 
 onBeforeUnmount(() => {
+  persistSftpWorkspace()
+  workspaceHydrated = false
+  if (workspaceSaveTimer !== null) {
+    window.clearTimeout(workspaceSaveTimer)
+    workspaceSaveTimer = null
+  }
+  viewDisposed = true
   unsubscribeNativeDragJobs?.()
   window.removeEventListener('keydown', handleNativeDragEscape)
   if (conflictDialog.value.resolve) chooseConflict('cancel')

@@ -2156,12 +2156,6 @@ p,
   gap: 8px;
 }
 
-.backend-notice {
-  width: 100%;
-  box-sizing: border-box;
-  margin: 0;
-}
-
 .backend-actions {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -2,15 +2,6 @@
   <section class="backend-view">
     <div class="backend-grid">
       <div class="backend-side">
-        <el-alert
-          v-if="notice"
-          class="backend-notice"
-          :title="notice"
-          :type="noticeType"
-          show-icon
-          closable
-          @close="notice = ''"
-        />
         <section class="settings-section backend-preferences">
           <div class="panel-header">
             <div>
@@ -176,8 +167,6 @@ const info = reactive<BackendInfo>({ config_dir: '', sftp_open_cache_dir: '', cl
 const logs = ref<string[]>([])
 const logRef = ref<HTMLElement | null>(null)
 const logScroller = createAutoScroll(() => logRef.value)
-const notice = ref('')
-const noticeType = ref<'success' | 'info' | 'warning' | 'error'>('info')
 const importInput = ref<HTMLInputElement | null>(null)
 const appVersion = ref('')
 const tauriMode = isTauriRuntime()
@@ -232,9 +221,7 @@ async function changeLanguage(value: string | number | boolean) {
   }
 }
 
-function setNotice(message: string, type: typeof noticeType.value = 'info') {
-  notice.value = message
-  noticeType.value = type
+function setNotice(message: string, type: 'success' | 'info' | 'warning' | 'error' = 'info') {
   ElMessage({ message, type, grouping: true })
 }
 

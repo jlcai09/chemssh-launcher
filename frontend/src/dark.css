@@ -271,6 +271,44 @@ html.dark .el-message-box {
   color: var(--lumen-ink) !important;
 }
 
+html.dark .el-message {
+  --el-message-text-color: #f5f5f7;
+  --el-message-close-icon-color: #a1a1aa;
+  --el-message-close-hover-color: #ffffff;
+  background: rgba(35, 35, 41, 0.96);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+html.dark body .el-message .el-message__content {
+  color: #f5f5f7;
+}
+
+html.dark body .el-message .el-message-icon--info {
+  color: #3898ff;
+}
+
+html.dark body .el-message .el-message-icon--success {
+  color: #4ade80;
+}
+
+html.dark body .el-message .el-message-icon--warning {
+  color: #fbbf24;
+}
+
+html.dark body .el-message .el-message-icon--error {
+  color: #f87171;
+}
+
+html.dark .el-message .el-message__closeBtn {
+  color: #a1a1aa;
+}
+
+html.dark .el-message .el-message__closeBtn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+}
+
 html.dark .el-segmented {
   background-color: #26262d;
   color: var(--lumen-ink-2);
