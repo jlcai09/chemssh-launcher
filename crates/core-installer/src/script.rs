@@ -38,7 +38,13 @@ pub fn build_probe_script(dir: &InstallDir) -> String {
     format!(
         r#"CS_DIR="{dir}"
 echo "HOME_DIR=$HOME"
-if [ -x "$CS_DIR/.venv/bin/python" ]; then echo "VENV_OK=1"; else echo "VENV_OK=0"; fi
+if [ -x "$CS_DIR/.venv/bin/python" ] \
+   && "$CS_DIR/.venv/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1 \
+   && "$CS_DIR/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  echo "VENV_OK=1"
+else
+  echo "VENV_OK=0"
+fi
 echo "__RECORD__"
 cat "$CS_DIR/install.json" 2>/dev/null
 echo
@@ -317,7 +323,23 @@ case "$CS_ACTION" in
 esac
 
 PY=""
-if [ "$CS_ACTION" = install ] || [ "$CS_ACTION" = repair ]; then NEED_PY=1; else NEED_PY=0; fi
+REUSE_VENV=0
+if [ "$CS_ACTION" = install ] && [ -e "$CS_DIR/.venv" ]; then
+  [ -x "$VPY" ] || die "existing .venv is incomplete; run repair to recreate it"
+  "$VPY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1 \
+    || die "existing .venv requires Python 3.10+; run repair to recreate it"
+  if ! "$VPY" -m pip --version >/dev/null 2>&1; then
+    say "pip is missing from the existing virtualenv; trying ensurepip"
+    "$VPY" -m ensurepip --upgrade >/dev/null 2>&1 \
+      || die "existing .venv has no pip and ensurepip is unavailable; recreate it with pip seeded or run repair"
+    "$VPY" -m pip --version >/dev/null 2>&1 \
+      || die "could not initialize pip in existing .venv; run repair"
+  fi
+  REUSE_VENV=1
+  say "reusing existing virtualenv: $CS_DIR/.venv"
+fi
+
+if [ "$CS_ACTION" = repair ] || { [ "$CS_ACTION" = install ] && [ "$REUSE_VENV" != 1 ]; }; then NEED_PY=1; else NEED_PY=0; fi
 if [ "$NEED_PY" = 1 ]; then
   if [ -n "$CS_PYTHON" ]; then
     cands="$CS_PYTHON"
@@ -423,7 +445,14 @@ if [ ! -f "$CS_DIR/config.yaml" ] && [ -f "$NEW/config.yaml" ]; then
 fi
 
 case "$CS_ACTION" in
-  install|repair)
+  install)
+    if [ "$REUSE_VENV" != 1 ]; then
+      say "creating virtualenv"
+      "$PY" -m venv "$CS_DIR/.venv"
+      VENV_NEW=1
+    fi
+    ;;
+  repair)
     rm -rf "$CS_DIR/.venv"
     say "creating virtualenv"
     "$PY" -m venv "$CS_DIR/.venv"
@@ -556,8 +585,24 @@ mod tests {
         assert!(s.contains("CS_DIR=\"$HOME/.chemssh\""));
         // config.yaml is only created when missing
         assert!(s.contains("[ ! -f \"$CS_DIR/config.yaml\" ]"));
-        // the virtualenv is only recreated for install and repair
-        assert!(s.contains("install|repair)\n    rm -rf \"$CS_DIR/.venv\""));
+        // a repair always recreates the virtualenv
+        assert!(s.contains("repair)\n    rm -rf \"$CS_DIR/.venv\""));
+    }
+
+    #[test]
+    fn install_reuses_a_valid_existing_venv_but_repair_recreates_it() {
+        let install = script(Action::Install, "", &[]);
+        let reuse = install.find("reusing existing virtualenv").unwrap();
+        let python_search = install.find("Python 3.10+ not found").unwrap();
+        let install_branch = install.find("if [ \"$REUSE_VENV\" != 1 ]; then").unwrap();
+        assert!(reuse < python_search, "existing venv is checked before global Python discovery");
+        assert!(python_search < install_branch);
+        assert!(install.contains("existing .venv is incomplete; run repair to recreate it"));
+        assert!(install.contains("existing .venv has no pip"));
+
+        let repair = script(Action::Repair, "", &[]);
+        assert!(repair.contains("CS_ACTION='repair'"));
+        assert!(repair.contains("repair)\n    rm -rf \"$CS_DIR/.venv\""));
     }
 
     #[test]
@@ -596,6 +641,8 @@ mod tests {
         let d = InstallDir::parse("~/.chemssh").unwrap();
         let s = build_probe_script(&d);
         assert!(s.contains("$CS_DIR/install.json"));
+        assert!(s.contains("sys.version_info >= (3, 10)"));
+        assert!(s.contains("-m pip --version"));
         assert!(s.contains("__RECORD__") && s.contains("__END__"));
     }
 

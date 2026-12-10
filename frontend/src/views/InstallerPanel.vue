@@ -2,7 +2,28 @@
   <component :is="embedded ? 'div' : 'section'" :class="embedded ? 'installer-panel is-embedded' : 'form-section installer-panel'">
     <h3 v-if="!embedded">{{ t('launcher.installer') }}</h3>
     <p class="field-hint">{{ t('launcher.installerHint') }}</p>
-    <p v-if="!profileId" class="field-hint">{{ t('launcher.installerSaveFirst') }}</p>
+    <div v-if="!profileId" class="installer-save-notice" role="status">
+      <div class="installer-save-main">
+        <span class="installer-save-icon" aria-hidden="true">
+          <el-icon><InfoFilled /></el-icon>
+        </span>
+        <div class="installer-save-copy">
+          <strong class="installer-save-title">{{ t('launcher.installerSaveFirstTitle') }}</strong>
+          <p class="installer-save-desc">{{ t('launcher.installerSaveFirst') }}</p>
+        </div>
+      </div>
+      <el-button
+        v-if="canSave"
+        class="installer-save-btn"
+        type="primary"
+        plain
+        size="small"
+        :icon="Check"
+        @click="emit('save')"
+      >
+        {{ t('launcher.actions.save') }}
+      </el-button>
+    </div>
     <template v-else>
       <div class="form-grid">
         <el-form-item :label="t('launcher.installerDir')">
@@ -79,6 +100,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { Check, InfoFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, postJSON, type Profile } from '../api'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
@@ -109,8 +131,8 @@ interface InstallerProgress {
   next: number
 }
 
-const props = defineProps<{ profileId: string; embedded?: boolean }>()
-const emit = defineEmits<{ (e: 'applied', profile: Profile): void }>()
+const props = defineProps<{ profileId: string; embedded?: boolean; canSave?: boolean }>()
+const emit = defineEmits<{ (e: 'applied', profile: Profile): void; (e: 'save'): void }>()
 
 const STORAGE_PREFIX = 'chemssh-launcher:installer:'
 const DEFAULT_PIP_INDEX = 'https://mirrors.aliyun.com/pypi/simple'
@@ -336,6 +358,60 @@ onBeforeUnmount(stopPolling)
 </script>
 
 <style scoped>
+.installer-save-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--el-color-primary-light-5);
+  background: var(--el-color-primary-light-9);
+}
+.installer-save-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.installer-save-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--el-color-primary-light-8);
+  color: var(--el-color-primary);
+  font-size: 15px;
+}
+.installer-save-copy {
+  min-width: 0;
+}
+.installer-save-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--el-text-color-primary);
+}
+.installer-save-desc {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+.installer-save-btn {
+  flex: none;
+}
+@media (max-width: 640px) {
+  .installer-save-notice {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
 .installer-actions {
   display: flex;
   flex-wrap: wrap;

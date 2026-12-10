@@ -20,7 +20,86 @@ use crate::state::AppState;
 
 struct TrayAvailableState(AtomicBool);
 
+const DEFAULT_RESTORE_WIDTH: u32 = 1240;
+const DEFAULT_RESTORE_HEIGHT: u32 = 820;
+
+fn clamp_restore_size(preferred: u32, work_area_size: u32) -> u32 {
+    if work_area_size == 0 {
+        return preferred;
+    }
+    let mut size = if preferred == 0 {
+        work_area_size * 72 / 100
+    } else {
+        preferred
+    };
+    let min_scaled = work_area_size * 78 / 100;
+    if size < min_scaled {
+        size = min_scaled;
+    }
+    let max_scaled = work_area_size * 88 / 100;
+    if size > max_scaled {
+        size = max_scaled;
+    }
+    size.max(1)
+}
+
+fn compute_default_restore_bounds(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    maximized: bool,
+) -> WindowBounds {
+    let width = clamp_restore_size(DEFAULT_RESTORE_WIDTH, work_w);
+    let height = clamp_restore_size(DEFAULT_RESTORE_HEIGHT, work_h);
+    let x = work_x + ((work_w as i32) - (width as i32)) / 2;
+    let y = work_y + ((work_h as i32) - (height as i32)) / 2;
+    WindowBounds {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    }
+}
+
+fn is_likely_maximized_snapshot(bounds: &WindowBounds, work_w: u32, work_h: u32) -> bool {
+    if !bounds.maximized || work_w == 0 || work_h == 0 {
+        return false;
+    }
+    bounds.width >= work_w * 95 / 100 && bounds.height >= work_h * 90 / 100
+}
+
+fn monitor_work_area(window: &tauri::WebviewWindow) -> Option<(i32, i32, u32, u32)> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+    let area = monitor.work_area();
+    if area.size.width == 0 || area.size.height == 0 {
+        return None;
+    }
+    Some((area.position.x, area.position.y, area.size.width, area.size.height))
+}
+
+fn window_monitor_work_area(window: &tauri::Window) -> Option<(i32, i32, u32, u32)> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+    let area = monitor.work_area();
+    if area.size.width == 0 || area.size.height == 0 {
+        return None;
+    }
+    Some((area.position.x, area.position.y, area.size.width, area.size.height))
+}
+
 fn save_window_bounds_snapshot(window: &tauri::Window) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
     let state = window.state::<AppState>();
     let Ok(mut settings) = load_ui_settings_file(&state.settings_path) else {
         return;
@@ -28,15 +107,17 @@ fn save_window_bounds_snapshot(window: &tauri::Window) {
     let maximized = window.is_maximized().unwrap_or(false);
     if maximized {
         if let Some(ref mut prev) = settings.window_bounds {
-            prev.maximized = true;
-        } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-            settings.window_bounds = Some(WindowBounds {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-                maximized: true,
-            });
+            if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
+                if is_likely_maximized_snapshot(prev, ww, wh) {
+                    *prev = compute_default_restore_bounds(wx, wy, ww, wh, true);
+                } else {
+                    prev.maximized = true;
+                }
+            } else {
+                prev.maximized = true;
+            }
+        } else if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
+            settings.window_bounds = Some(compute_default_restore_bounds(wx, wy, ww, wh, true));
         }
     } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
         if size.width >= 480 && size.height >= 360 {
@@ -52,16 +133,28 @@ fn save_window_bounds_snapshot(window: &tauri::Window) {
     let _ = save_ui_settings_file(&state.settings_path, &settings);
 }
 
-fn restore_window_bounds(window: &tauri::WebviewWindow, bounds: &WindowBounds) {
-    if bounds.width >= 480 && bounds.height >= 360 && bounds.width <= 7680 && bounds.height <= 4320
-    {
-        let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
-        if bounds.x > -4000 && bounds.x < 16000 && bounds.y > -4000 && bounds.y < 16000 {
-            let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+fn apply_initial_window_bounds(window: &tauri::WebviewWindow, saved: Option<&WindowBounds>) {
+    let work_area = monitor_work_area(window);
+    let effective = match (saved, work_area) {
+        (Some(bounds), Some((wx, wy, ww, wh))) if is_likely_maximized_snapshot(bounds, ww, wh) => {
+            Some(compute_default_restore_bounds(wx, wy, ww, wh, bounds.maximized))
         }
-    }
-    if bounds.maximized {
-        let _ = window.maximize();
+        (Some(bounds), _) => Some(bounds.clone()),
+        (None, Some((wx, wy, ww, wh))) => Some(compute_default_restore_bounds(wx, wy, ww, wh, true)),
+        (None, None) => None,
+    };
+
+    if let Some(bounds) = effective {
+        if bounds.width >= 480
+            && bounds.height >= 360
+            && bounds.width <= 7680
+            && bounds.height <= 4320
+        {
+            let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
+            if bounds.x > -4000 && bounds.x < 16000 && bounds.y > -4000 && bounds.y < 16000 {
+                let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+            }
+        }
     }
 }
 
@@ -198,9 +291,7 @@ pub fn run() {
                         .enable_clipboard_access()
                         .build()?;
                     if window_config.label == "main" {
-                        if let Some(ref bounds) = saved_bounds {
-                            restore_window_bounds(&built, bounds);
-                        }
+                        apply_initial_window_bounds(&built, saved_bounds.as_ref());
                     }
                 }
             }
@@ -211,10 +302,14 @@ pub fn run() {
                 .store(tray_ok, Ordering::SeqCst);
 
             let handle = app.handle().clone();
+            let fallback_maximize = saved_bounds.as_ref().map(|b| b.maximized).unwrap_or(true);
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if !fallback_flag.swap(true, Ordering::SeqCst) {
                     if let Some(window) = handle.get_webview_window("main") {
+                        if fallback_maximize {
+                            let _ = window.maximize();
+                        }
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
@@ -404,4 +499,60 @@ pub fn run() {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod window_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_restore_size_matches_go_78_to_88_percent_policy() {
+        // 1920x1040 work area: 1240 < 78% (1497) -> 1497; 820 in [811, 915] -> 820
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_WIDTH, 1920), 1497);
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_HEIGHT, 1040), 820);
+
+        // 2560x1400 work area: both scaled up to 78%
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_WIDTH, 2560), 1996);
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_HEIGHT, 1400), 1092);
+
+        // 1366x728 work area: both clamped down to 88%
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_WIDTH, 1366), 1202);
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_HEIGHT, 728), 640);
+
+        // Zero work area falls back to preferred
+        assert_eq!(clamp_restore_size(DEFAULT_RESTORE_WIDTH, 0), DEFAULT_RESTORE_WIDTH);
+    }
+
+    #[test]
+    fn compute_default_restore_bounds_centers_in_work_area() {
+        let bounds = compute_default_restore_bounds(100, 40, 2560, 1400, true);
+        assert_eq!(bounds.width, 1996);
+        assert_eq!(bounds.height, 1092);
+        assert_eq!(bounds.x, 100 + (2560 - 1996) / 2);
+        assert_eq!(bounds.y, 40 + (1400 - 1092) / 2);
+        assert!(bounds.maximized);
+    }
+
+    #[test]
+    fn detects_poisoned_maximized_snapshot_without_affecting_normal_bounds() {
+        let poisoned = WindowBounds {
+            x: -8,
+            y: -8,
+            width: 1920,
+            height: 1009,
+            maximized: true,
+        };
+        assert!(is_likely_maximized_snapshot(&poisoned, 1920, 1040));
+
+        // Non-maximized large window chosen intentionally by user is preserved
+        let normal_large = WindowBounds {
+            maximized: false,
+            ..poisoned.clone()
+        };
+        assert!(!is_likely_maximized_snapshot(&normal_large, 1920, 1040));
+
+        // Normal restore bounds under maximized state are preserved
+        let healthy = compute_default_restore_bounds(0, 0, 1920, 1040, true);
+        assert!(!is_likely_maximized_snapshot(&healthy, 1920, 1040));
+    }
 }

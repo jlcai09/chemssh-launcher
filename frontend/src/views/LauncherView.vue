@@ -265,7 +265,7 @@
                 <el-input v-model="current.start_command" type="textarea" :rows="5" :placeholder="isLocalProfile ? t('launcher.placeholder.localStartCommand') : t('launcher.placeholder.startCommand')" />
               </el-form-item>
             </template>
-            <InstallerPanel v-else :profile-id="current.id" embedded @applied="handleInstallerApplied" />
+            <InstallerPanel v-else :profile-id="current.id" embedded can-save @applied="handleInstallerApplied" @save="saveProfile" />
           </section>
 
           <details class="form-section form-section-collapsible">

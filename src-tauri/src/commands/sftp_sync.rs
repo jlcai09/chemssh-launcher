@@ -205,6 +205,8 @@ struct EditCopy {
     local_path: PathBuf,
     endpoint: Endpoint,
     active: Arc<AtomicBool>,
+    // Serialize a reopen with auto-upload for this copy, not for other files.
+    operation: Arc<Mutex<()>>,
 }
 
 struct Watch {
@@ -251,37 +253,82 @@ impl SftpOpenSyncManager {
         let _gate = self.cache_gate.lock().await;
         let key = (session_id.clone(), remote_path.clone());
         let previous = self.watches.lock().await.get(&key).map(|w| w.copy.clone());
-        if let Some(previous) = previous.as_ref() {
-            if !previous.active.load(Ordering::Acquire) {
-                return Err(
-                    "SFTP edit session was disconnected; cached edits were retained".into(),
-                );
-            }
-            match LocalStamp::read(&previous.local_path).await {
-                Ok(_) => return Ok(previous.local_path.clone()),
+        if let Some(previous) = previous {
+            let _operation = previous.operation.lock().await;
+            let (baseline, blocked) = {
+                let watches = self.watches.lock().await;
+                let watch = &watches[&key];
+                (watch.baseline, watch.blocked)
+            };
+            check_copy_active(&previous)?;
+            let stamp = match LocalStamp::read(&previous.local_path).await {
+                Ok(stamp) => stamp,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // The path can be briefly absent while an editor saves by rename.
                     return Err("cached edit copy is temporarily unavailable; wait for the editor or reconnect to open a new copy".into());
                 }
                 Err(e) => return Err(format!("cannot reopen cached edit copy: {e}")),
+            };
+            if blocked || !cache_matches_baseline(&previous.local_path, stamp, baseline).await? {
+                return Ok(previous.local_path.clone());
             }
+
+            let managed = sftp_manager.get_session(&session_id).await?;
+            let (transport, _) = managed.ensure_live().await?;
+            if Endpoint::of(&transport) != previous.endpoint {
+                return Err("remote endpoint changed; cached edits were retained".into());
+            }
+            let (canonical, before) =
+                resolve_edit_path(&transport.sftp, &remote_path, workspace_root).await?;
+            let (hash, _) = verify_remote_fingerprint(&transport, &canonical, &before)
+                .await
+                .map_err(|e| e.to_string())?;
+            let refresh = if hash == baseline {
+                None
+            } else {
+                // Download beside the edit copy so publication can replace it atomically.
+                Some(
+                    stage_cache_refresh(
+                        &transport.sftp,
+                        &canonical,
+                        &before,
+                        &previous.local_path,
+                        hash,
+                    )
+                    .await?,
+                )
+            };
+            if refresh.is_some()
+                && !cache_matches_baseline(&previous.local_path, stamp, baseline).await?
+            {
+                return Err("cached edit changed while reopening; local copy was retained".into());
+            }
+            let mut watches = self.watches.lock().await;
+            check_copy_active(&previous)?;
+            let (_, current) = sftp_manager.get_entry_with_id(&session_id).await?;
+            if !Arc::ptr_eq(&transport.sftp, &current.sftp) {
+                return Err(
+                    "SFTP transport changed during cache refresh; reopen the file to retry".into(),
+                );
+            }
+            if LocalStamp::read(&previous.local_path).await.ok() != Some(stamp) {
+                return Err("cached edit changed while reopening; local copy was retained".into());
+            }
+            let watch = watches
+                .get_mut(&key)
+                .expect("cache gate protects existing watch");
+            if let Some(refresh) = refresh {
+                publish_cache_refresh(watch, refresh, hash, canonical)?;
+            } else {
+                watch.copy.canonical_path = canonical;
+            }
+            return Ok(previous.local_path.clone());
         }
 
         let managed = sftp_manager.get_session(&session_id).await?;
         let (transport, _) = managed.ensure_live().await?;
-        let (canonical_path, before_meta) = canonical_regular_path(&transport.sftp, &remote_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(root) = workspace_root {
-            let canonical_root = transport
-                .sftp
-                .canonicalize(root)
-                .await
-                .map_err(|e| sftp_err("resolve remote workspace", e).to_string())?;
-            if !path_in_remote_workspace(&canonical_path, &canonical_root) {
-                return Err("remote edit file is outside the ChemSSH workspace".into());
-            }
-        }
+        let (canonical_path, before_meta) =
+            resolve_edit_path(&transport.sftp, &remote_path, workspace_root).await?;
 
         tokio::fs::create_dir_all(cache_root)
             .await
@@ -325,6 +372,7 @@ impl SftpOpenSyncManager {
                     local_path: path.clone(),
                     endpoint: Endpoint::of(&transport),
                     active: Arc::new(AtomicBool::new(true)),
+                    operation: Arc::new(Mutex::new(())),
                 },
                 baseline,
                 synced_stamp,
@@ -486,9 +534,22 @@ impl SftpOpenSyncManager {
             .await
             .iter()
             .filter(|(_, w)| w.copy.active.load(Ordering::Acquire) && !w.blocked)
-            .map(|(key, w)| (key.clone(), w.copy.clone()))
+            .map(|(key, w)| (key.clone(), Arc::clone(&w.copy.operation)))
             .collect();
-        for (key, copy) in candidates {
+        for (key, operation) in candidates {
+            let Ok(_operation) = operation.try_lock() else {
+                continue;
+            };
+            let copy = {
+                let watches = self.watches.lock().await;
+                let Some(watch) = watches.get(&key) else {
+                    continue;
+                };
+                if watch.blocked || !watch.copy.active.load(Ordering::Acquire) {
+                    continue;
+                }
+                watch.copy.clone()
+            };
             let stamp = LocalStamp::read(&copy.local_path).await.ok();
             let now = Instant::now();
             let (stamp, baseline) = {
@@ -561,6 +622,97 @@ impl SftpOpenSyncManager {
                 .await;
         }
     }
+}
+
+fn check_copy_active(copy: &EditCopy) -> Result<(), String> {
+    if !copy.active.load(Ordering::Acquire) {
+        return Err("SFTP edit session was disconnected; cached edits were retained".into());
+    }
+    Ok(())
+}
+
+async fn cache_matches_baseline(
+    path: &Path,
+    stamp: LocalStamp,
+    baseline: Fingerprint,
+) -> Result<bool, String> {
+    if stamp.len > MAX_SYNC_FILE_BYTES {
+        return Ok(false);
+    }
+    fingerprint_local(path, stamp)
+        .await
+        .map(|hash| hash == baseline)
+        .map_err(|e| format!("cannot verify cached edit copy: {e}"))
+}
+
+async fn resolve_edit_path(
+    sftp: &SftpSession,
+    path: &str,
+    workspace_root: Option<String>,
+) -> Result<(String, FileAttributes), String> {
+    let (canonical, meta) = canonical_regular_path(sftp, path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(root) = workspace_root {
+        let root = sftp
+            .canonicalize(root)
+            .await
+            .map_err(|e| sftp_err("resolve remote workspace", e).to_string())?;
+        if !path_in_remote_workspace(&canonical, &root) {
+            return Err("remote edit file is outside the ChemSSH workspace".into());
+        }
+    }
+    Ok((canonical, meta))
+}
+
+async fn stage_cache_refresh(
+    sftp: &SftpSession,
+    canonical: &str,
+    before: &FileAttributes,
+    path: &Path,
+    expected: Fingerprint,
+) -> Result<tempfile::NamedTempFile, String> {
+    let parent = path
+        .parent()
+        .ok_or("cached edit copy has no parent directory")?;
+    let staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut writer = tokio::fs::File::from_std(staged.reopen().map_err(|e| e.to_string())?);
+    let (read, _) = remote_fingerprint_with_before(sftp, canonical, before, &mut writer)
+        .await
+        .map_err(|e| e.to_string())?;
+    if read != expected {
+        return Err("remote edit file changed while refreshing the cache; reopen to retry".into());
+    }
+    writer.flush().await.map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(staged)
+}
+
+fn publish_cache_refresh(
+    watch: &mut Watch,
+    staged: tempfile::NamedTempFile,
+    baseline: Fingerprint,
+    canonical: String,
+) -> Result<(), String> {
+    let stamp = LocalStamp::from_metadata(staged.as_file().metadata().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let file = staged
+        .persist(&watch.copy.local_path)
+        .map_err(|e| format!("cannot replace cached edit copy: {}", e.error))?;
+    // Rename can change ctime. Use the installed file handle, not a new lookup
+    // that might already point to an editor's replacement file.
+    let stamp = file
+        .metadata()
+        .and_then(LocalStamp::from_metadata)
+        .unwrap_or(stamp);
+    watch.copy.canonical_path = canonical;
+    watch.baseline = baseline;
+    watch.synced_stamp = stamp;
+    watch.seen_stamp = Some(stamp);
+    watch.seen_since = Instant::now();
+    watch.retry_at = None;
+    watch.ignored_stamp = None;
+    Ok(())
 }
 
 fn path_in_remote_workspace(path: &str, root: &str) -> bool {
@@ -958,6 +1110,7 @@ mod tests {
                 local_path: path.clone(),
                 endpoint: Endpoint("example.com".into(), 22, "user".into()),
                 active: Arc::new(AtomicBool::new(active)),
+                operation: Arc::new(Mutex::new(())),
             },
             baseline: fingerprint_local(&path, stamp).await.unwrap(),
             synced_stamp: stamp,
@@ -1024,6 +1177,100 @@ mod tests {
         assert_eq!(result, clean);
         assert_eq!(tokio::fs::read(&result).await.unwrap(), b"modified");
         assert_eq!(manager.watches.lock().await[&key].baseline, baseline);
+    }
+
+    struct ReadOnlyServer(&'static [u8]);
+
+    impl russh_sftp::server::Handler for ReadOnlyServer {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            Self::Error::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            flags: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            assert!(flags.contains(OpenFlags::READ) && !flags.contains(OpenFlags::WRITE));
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: filename,
+            })
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            _: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some(0o100644);
+            attrs.mtime = Some(100);
+            attrs.size = Some(self.0.len() as u64);
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            _: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+            let offset = offset as usize;
+            if offset >= self.0.len() {
+                return Err(Self::Error::Eof);
+            }
+            Ok(russh_sftp::protocol::Data {
+                id,
+                data: self.0[offset..self.0.len().min(offset + len as usize)].to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_downloads_same_size_update_and_only_publishes_verified_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = SftpOpenSyncManager::new();
+        let path = add_copy(&manager, tmp.path(), "session", true).await;
+        let key = ("session".into(), "/home/user/edit.txt".into());
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(stream, ReadOnlyServer(b"updated!")).await;
+        let sftp = SftpSession::new(client).await.unwrap();
+        let before = sftp.symlink_metadata(&key.1 as &str).await.unwrap();
+        let mut watches = manager.watches.lock().await;
+        let watch = watches.get_mut(&key).unwrap();
+        assert_eq!(before.size, Some(watch.synced_stamp.len));
+        assert!(
+            cache_matches_baseline(&path, watch.synced_stamp, watch.baseline)
+                .await
+                .unwrap()
+        );
+
+        let (remote_hash, _) =
+            remote_fingerprint_with_before(&sftp, &key.1, &before, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        assert_ne!(remote_hash, watch.baseline);
+        assert!(
+            stage_cache_refresh(&sftp, &key.1, &before, &path, watch.baseline)
+                .await
+                .is_err()
+        );
+        let staged = stage_cache_refresh(&sftp, &key.1, &before, &path, remote_hash)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"original");
+        publish_cache_refresh(watch, staged, remote_hash, key.1.clone()).unwrap();
+
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"updated!");
+        assert_eq!(watch.baseline, remote_hash);
+        assert_eq!(watch.synced_stamp, LocalStamp::read(&path).await.unwrap());
+        assert_eq!(watch.seen_stamp, Some(watch.synced_stamp));
     }
 
     #[tokio::test]

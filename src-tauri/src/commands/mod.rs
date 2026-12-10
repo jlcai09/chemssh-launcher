@@ -91,6 +91,6 @@ mod tests {
 
     #[test]
     fn ping_returns_package_version() {
-        assert_eq!(ping(), "0.4.1");
+        assert_eq!(ping(), "0.4.2");
     }
 }

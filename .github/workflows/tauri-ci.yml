@@ -1,4 +1,4 @@
-name: Tauri v2 CI (0.4.1)
+name: Tauri v2 CI (0.4.2)
 
 on:
   push:
@@ -62,7 +62,7 @@ jobs:
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chemssh-launcher-0.4.1-windows-x64
+          name: chemssh-launcher-0.4.2-windows-x64
           retention-days: 14
           if-no-files-found: error
           path: |

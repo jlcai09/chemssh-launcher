@@ -664,7 +664,15 @@
       >
         <template v-if="sftpSelectedEntries.length === 1">
           <button type="button" role="menuitem" @click="runSftpMenuAction('open')">
-            {{ sftpSelectedEntries[0].is_dir ? t('sftp.open') : t('terminal.sftpOpenEdit') }}
+            {{ t('sftp.open') }}
+          </button>
+          <button
+            v-if="!sftpSelectedEntries[0].is_dir"
+            type="button"
+            role="menuitem"
+            @click="runSftpMenuAction('openText')"
+          >
+            {{ t('sftp.editWithNotepad') }}
           </button>
         </template>
         <button v-if="sftpHasDownloadableSelection" type="button" role="menuitem" @click="runSftpMenuAction('download')">
@@ -2314,12 +2322,15 @@ async function extractSftpSelection() {
 }
 
 function runSftpMenuAction(
-  action: 'open' | 'download' | 'newFile' | 'newFolder' | 'uploadFiles' | 'uploadFolder' | 'rename' | 'copyPath' | 'extract' | 'delete'
+  action: 'open' | 'openText' | 'download' | 'newFile' | 'newFolder' | 'uploadFiles' | 'uploadFolder' | 'rename' | 'copyPath' | 'extract' | 'delete'
 ) {
   closeSftpContextMenu()
   switch (action) {
     case 'open':
       if (sftpSelectedEntries.value[0]) openSftpEntry(sftpSelectedEntries.value[0])
+      break
+    case 'openText':
+      if (sftpSelectedEntries.value[0]) openSftpEntryText(sftpSelectedEntries.value[0])
       break
     case 'download':
       void downloadSftpSelection()
@@ -2490,20 +2501,28 @@ function openSftpEntry(entry: FileEntry) {
     void navigateSftpPanel(tab, path)
     return
   }
-  void openSftpFile(tab, entry, path)
+  void openSftpFile(tab, entry, path, false)
 }
 
-// Mirrors the SFTP page's Open action: cache the file locally, hand it to the
-// OS file association, and let the backend watch it and upload every change
-// back to the remote path while the session stays connected.
-async function openSftpFile(tab: TerminalTab, entry: FileEntry, path: string) {
+function openSftpEntryText(entry: FileEntry) {
+  const tab = activeTab.value
+  if (!tab || !tab.sftp.open || entry.is_dir) return
+  const path = entry.path || joinPath(tab.sftp.loadedPath || '.', entry.name, 'remote')
+  void openSftpFile(tab, entry, path, true)
+}
+
+// Mirrors the SFTP page's Open / Edit with Notepad actions: cache the file
+// locally, hand it to the OS file association or text editor, and let the
+// backend watch it and upload every change back while the session stays connected.
+async function openSftpFile(tab: TerminalTab, entry: FileEntry, path: string, asText = false) {
   if (entry.size > REMOTE_OPEN_SYNC_MAX_BYTES) {
     ElMessage.warning(t('sftp.openTooLarge'))
     return
   }
   try {
     const sessionID = await connectSftp(tab)
-    await postJSON<{ path: string }>('/api/sftp/open', { session: sessionID, path })
+    const endpoint = asText ? '/api/sftp/open-text' : '/api/sftp/open'
+    await postJSON<{ path: string }>(endpoint, { session: sessionID, path })
     runtimeFor(tab)?.sftpSyncedFiles.add(path)
   } catch (error) {
     ElMessage.error(t('terminal.sftpOpenFailed', { error: errorMessage(error) }))
