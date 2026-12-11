@@ -1,35 +1,6 @@
 <template>
   <section class="browser-shell">
     <header class="browser-chrome">
-      <div class="browser-tools">
-        <el-tooltip :content="t('shell.back')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="ArrowLeft" circle :disabled="!canBack" @click="goBack" />
-        </el-tooltip>
-        <el-tooltip :content="t('shell.forward')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="ArrowRight" circle :disabled="!canForward" @click="goForward" />
-        </el-tooltip>
-        <el-tooltip :content="t('shell.reload')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Refresh" circle @click="reloadActive" />
-        </el-tooltip>
-        <form class="address-form" @submit.prevent="navigateActive(address)">
-          <el-input v-model="address" :placeholder="t('shell.addressPlaceholder')" />
-        </form>
-        <el-tooltip :content="t('app.commandPalette') + ' (Ctrl+Shift+P)'" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Search" circle @click="openShellPalette" />
-        </el-tooltip>
-        <el-tooltip :content="t('shell.downloads')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Download" circle @click="openDownloadsPanel" />
-        </el-tooltip>
-        <button
-          v-if="updateInfo?.update_available"
-          type="button"
-          class="shell-update-pill"
-          :title="t('updater.title')"
-          @click="updateDialogVisible = true"
-        >
-          <span>↑ {{ t('updater.pill', { version: updateInfo.latest_version }) }}</span>
-        </button>
-      </div>
       <div class="browser-tabs">
         <button
           v-for="tab in orderedTabs"
@@ -48,7 +19,27 @@
           <el-icon v-if="!tab.pinned" class="browser-tab-close" @click.stop="closeTab(tab.id)"><Close /></el-icon>
         </button>
         <el-tooltip :content="t('shell.newTab')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Plus" circle @click="createTab('', 'about:blank')" />
+          <el-button :icon="Plus" circle :aria-label="t('shell.newTab')" @click="createTab('', 'about:blank')" />
+        </el-tooltip>
+      </div>
+      <div class="browser-tools">
+        <button
+          v-if="updateInfo?.update_available"
+          type="button"
+          class="shell-update-pill"
+          :title="t('updater.title')"
+          @click="updateDialogVisible = true"
+        >
+          <span>↑ {{ t('updater.pill', { version: updateInfo.latest_version }) }}</span>
+        </button>
+        <el-tooltip :content="t('shell.reload')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Refresh" circle :aria-label="t('shell.reload')" @click="reloadActive" />
+        </el-tooltip>
+        <el-tooltip :content="t('app.commandPalette') + ' (Ctrl+Shift+P)'" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Search" circle :aria-label="t('app.commandPalette')" @click="openShellPalette" />
+        </el-tooltip>
+        <el-tooltip :content="t('shell.downloads')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
+          <el-button :icon="Download" circle :aria-label="t('shell.downloads')" @click="openDownloadsPanel" />
         </el-tooltip>
       </div>
     </header>
@@ -164,7 +155,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, ArrowRight, Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
+import { Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { api, formatBytes, postJSON } from '../api'
 import { iframeAllowForURL } from '../shellPermissions'
 import { isTauriRuntime } from '../tauriBridge'
@@ -181,8 +172,6 @@ interface BrowserTab {
   titleKey: PageTitleKey | ''
   url: string
   pinned: boolean
-  history: string[]
-  historyIndex: number
 }
 
 interface TabTitle {
@@ -200,7 +189,6 @@ declare global {
 const tabs = reactive<BrowserTab[]>([])
 const tabOrder = ref<string[]>([])
 const activeID = ref('')
-const address = ref('')
 const draggingID = ref('')
 const currentSessionURL = ref('')
 const currentSessionOpenSeq = ref(0)
@@ -286,8 +274,6 @@ const orderedTabs = computed(() => {
   const missing = tabs.filter(tab => !tabOrder.value.includes(tab.id))
   return [...ordered, ...missing]
 })
-const canBack = computed(() => Boolean(activeTab.value && activeTab.value.historyIndex > 0))
-const canForward = computed(() => Boolean(activeTab.value && activeTab.value.historyIndex < activeTab.value.history.length - 1))
 
 function normalizeAddressInput(value: string) {
   return String(value || '').trim().replace(/[\u3002\uff0e\uff61]/g, '.')
@@ -388,9 +374,7 @@ function createTab(title: string, url: string, pinned = false, focus = true) {
     title: '',
     titleKey: '',
     url: finalURL,
-    pinned,
-    history: [finalURL],
-    historyIndex: 0
+    pinned
   }
   applyTabTitle(tab, title)
   tabs.push(tab)
@@ -424,7 +408,6 @@ function activate(id: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
   activeID.value = id
-  address.value = tab.url === 'about:blank' ? '' : tab.url
   const profileID = chemsshProfileIDOf(tab.url)
   if (profileID) {
     void postJSON('/api/session/activate', { profile_id: profileID }).catch(() => {})
@@ -446,23 +429,12 @@ function closeTab(id: string) {
   if (activeID.value === id) activate(nextActiveID)
 }
 
-function navigateTab(id: string, url: string, addHistory = true) {
+function navigateTab(id: string, url: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
-  const finalURL = absoluteURL(url)
-  tab.url = finalURL
+  tab.url = absoluteURL(url)
   readyTabs.delete(id)
   applyTabTitle(tab)
-  if (addHistory) {
-    tab.history = tab.history.slice(0, tab.historyIndex + 1)
-    tab.history.push(finalURL)
-    tab.historyIndex = tab.history.length - 1
-  }
-  if (id === activeID.value) address.value = finalURL === 'about:blank' ? '' : finalURL
-}
-
-function navigateActive(url: string) {
-  if (activeID.value) navigateTab(activeID.value, url)
 }
 
 function reloadActive() {
@@ -480,20 +452,6 @@ function reloadActive() {
     if (disposed) return
     tab.url = url
   }, 0))
-}
-
-function goBack() {
-  const tab = activeTab.value
-  if (!tab || tab.historyIndex <= 0) return
-  tab.historyIndex -= 1
-  navigateTab(tab.id, tab.history[tab.historyIndex], false)
-}
-
-function goForward() {
-  const tab = activeTab.value
-  if (!tab || tab.historyIndex >= tab.history.length - 1) return
-  tab.historyIndex += 1
-  navigateTab(tab.id, tab.history[tab.historyIndex], false)
 }
 
 function startTabDrag(id: string, event: DragEvent) {
@@ -627,10 +585,8 @@ function openSessionTab(name: string, target: string, tabURL: string, profileID 
 function finishWaitingTab(source: Window | null, target: string, name: string) {
   const tab = tabs.find(item => tabFrames.get(item.id)?.contentWindow === source)
   if (!tab || !target) return
-  const finalURL = absoluteURL(target)
   tab.sessionName = name || tab.sessionName
-  tab.history[tab.historyIndex] = finalURL
-  navigateTab(tab.id, finalURL, false)
+  navigateTab(tab.id, target)
 }
 
 function focusLauncherTab() {

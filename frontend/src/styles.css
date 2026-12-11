@@ -2186,6 +2186,7 @@ p,
   height: 100dvh;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   background:
     linear-gradient(115deg, rgba(22, 115, 143, 0.14) 0%, transparent 36%),
@@ -2194,8 +2195,8 @@ p,
 }
 
 .browser-chrome {
-  display: grid;
-  grid-template-rows: 40px 46px;
+  display: flex;
+  min-height: 46px;
   border-bottom: 1px solid rgba(94, 111, 126, 0.2);
   background: linear-gradient(180deg, var(--glass-strong) 0%, rgba(246, 250, 252, 0.52) 100%);
   box-shadow: var(--shadow-glass);
@@ -2203,6 +2204,7 @@ p,
 }
 
 .browser-tabs {
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -2229,11 +2231,15 @@ p,
 }
 
 .browser-tools {
-  min-width: 0;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px 8px;
+  padding: 0 10px;
+}
+
+.browser-tools .el-button + .el-button {
+  margin-left: 0;
 }
 
 .browser-chrome .el-button.is-circle,
@@ -2265,17 +2271,6 @@ p,
 .terminal-add-tab.el-button.is-circle:active {
   transform: translateY(0) scale(1);
   box-shadow: 0 2px 4px rgba(24, 39, 54, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-}
-
-.browser-chrome .el-button.is-circle.is-disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  transform: none;
-}
-
-.address-form {
-  min-width: 0;
-  flex: 1;
 }
 
 .browser-pages {
@@ -3071,10 +3066,6 @@ body,
   .file-column-resizer-size-time,
   .file-column-divider-size-time {
     display: none;
-  }
-
-  .browser-tools {
-    overflow-x: auto;
   }
 }
 

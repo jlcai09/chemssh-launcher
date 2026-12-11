@@ -3432,25 +3432,17 @@ body .el-message .el-message-icon--error {
 }
 
 .browser-chrome {
-  display: grid;
-  grid-template-rows: 48px 36px;
+  min-height: 36px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.16);
-  background: #e9e9ec;
+  background: #e3e4e8;
   box-shadow: none;
 }
 
 .browser-tools {
-  min-width: 0;
-  display: flex;
-  align-items: center;
   gap: 6px;
-  padding: 0 12px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.09);
-  background: #f1f1f4;
 }
 
-.browser-chrome .el-button.is-circle,
-.browser-chrome .browser-tools .el-button.is-circle {
+.browser-chrome .el-button.is-circle {
   width: 28px;
   height: 28px;
   border: 1px solid rgba(0, 0, 0, 0.16);
@@ -3460,8 +3452,7 @@ body .el-message .el-message-icon--error {
   font-size: calc(14px * var(--lumen-ui-scale));
 }
 
-.browser-chrome .el-button.is-circle:hover,
-.browser-chrome .browser-tools .el-button.is-circle:hover {
+.browser-chrome .el-button.is-circle:hover {
   border-color: rgba(0, 0, 0, 0.26);
   background: #ffffff;
   color: #1d1d1f;
@@ -3475,52 +3466,9 @@ body .el-message .el-message-icon--error {
   outline-offset: 1px;
 }
 
-.browser-chrome .el-button.is-circle.is-disabled {
-  border-color: rgba(0, 0, 0, 0.08);
-  background: rgba(255, 255, 255, 0.45);
-  opacity: 0.42;
-}
-
-.browser-shell .address-form {
-  min-width: 0;
-  flex: 1;
-  margin: 0 4px;
-}
-
-.browser-shell .address-form .el-input__wrapper {
-  min-height: 30px;
-  padding: 1px 11px;
-  border: 0;
-  border-radius: 7px;
-  background: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18) !important;
-}
-
-.browser-shell .address-form .el-input__inner {
-  height: 28px;
-  color: #3a3a3c;
-  font-size: calc(12px * var(--lumen-ui-scale));
-}
-
-.browser-shell .address-form .el-input__wrapper.is-focus {
-  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.2), inset 0 0 0 1px #0a84ff !important;
-}
-
 .browser-tabs {
-  min-width: 0;
-  display: flex;
-  align-items: center;
   gap: 4px;
-  padding: 0 10px;
-  background: #e3e4e8;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.browser-tabs::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+  padding: 3px 10px;
 }
 
 .browser-tab {
@@ -3605,6 +3553,7 @@ body .el-message .el-message-icon--error {
 }
 
 .browser-tabs > .el-button.is-circle {
+  flex: 0 0 auto;
   width: 28px;
   height: 28px;
   margin: 0 0 0 2px;
