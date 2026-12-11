@@ -778,6 +778,7 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import { api, APIError, formatBytes, joinPath, parentPath, postJSON, withLauncherToken, type FileEntry, type Profile, type ShellOpenResponse } from '../api'
 import { appEvents } from '../appEvents'
+import { trimPathInput } from '../pathInput'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
 import {
   collectDropUploadEntries,
@@ -1385,7 +1386,7 @@ const sftpPathInput = computed({
   get: () => activeTab.value?.sftp.path || '',
   set: value => {
     const tab = activeTab.value
-    if (tab) tab.sftp.path = value
+    if (tab) tab.sftp.path = trimPathInput(value)
   }
 })
 const statusText = computed(() => {
@@ -2472,7 +2473,9 @@ function refreshSftpPanel() {
 function goSftpPath() {
   const tab = activeTab.value
   if (!tab || !tab.sftp.open) return
-  void navigateSftpPanel(tab, tab.sftp.path.trim() || tab.cwd || '.')
+  const path = tab.sftp.path
+  tab.sftp.path = path
+  void navigateSftpPanel(tab, path || tab.cwd || '.')
 }
 
 function goSftpBack() {

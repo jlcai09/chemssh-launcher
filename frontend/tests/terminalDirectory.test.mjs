@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isTerminalDirectory, terminalUploadDirectory } from '../src/terminalDirectory.ts'
+import { trimPathInput } from '../src/pathInput.ts'
 
 const unavailable = 'terminal directory unavailable'
 
@@ -42,4 +43,11 @@ test('valid remote paths preserve spaces, quotes, Unicode and root', async () =>
     assert.equal(isTerminalDirectory(path), true)
     assert.equal(await terminalUploadDirectory('', async () => ({ path }), unavailable), path)
   }
+})
+
+test('path input trims accidental outer whitespace but preserves internal spaces', () => {
+  assert.equal(trimPathInput('  /home/user/NNP/round 3/dbs  '), '/home/user/NNP/round 3/dbs')
+  assert.equal(trimPathInput('\n\t/home/user/project\t\n'), '/home/user/project')
+  assert.equal(trimPathInput('/home/user/ space '), '/home/user/ space')
+  assert.equal(trimPathInput('   '), '')
 })

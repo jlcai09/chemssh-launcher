@@ -11,29 +11,13 @@ pub fn assemble_remote_command(profile: &Profile, proxy_env: &[EnvPair]) -> Stri
         out.push_str(profile.pre_start_commands.trim_end_matches(['\r', '\n']));
         out.push('\n');
     }
-    out.push_str("__chemssh_launcher_pid=\n");
-    out.push_str("__chemssh_launcher_cleanup() {\n");
-    out.push_str("  if [ -n \"$__chemssh_launcher_pid\" ]; then\n");
-    out.push_str("    kill -TERM \"$__chemssh_launcher_pid\" 2>/dev/null || true\n");
-    out.push_str("    i=0\n");
-    out.push_str("    while kill -0 \"$__chemssh_launcher_pid\" 2>/dev/null && [ \"$i\" -lt 5 ]; do\n");
-    out.push_str("      i=$((i + 1))\n");
-    out.push_str("      sleep 1\n");
-    out.push_str("    done\n");
-    out.push_str("    kill -KILL \"$__chemssh_launcher_pid\" 2>/dev/null || true\n");
-    out.push_str("    wait \"$__chemssh_launcher_pid\" 2>/dev/null || true\n");
-    out.push_str("  fi\n");
-    out.push_str("}\n");
-    out.push_str("trap '__chemssh_launcher_cleanup; exit 143' INT TERM HUP\n");
-    out.push_str(&background_last_command(&effective_start_command(profile)));
+    // The detached process must not inherit the SSH session or its stdio. Health checks, rather
+    // than the SSH exec channel, track the service after bootstrap.
+    out.push_str("__chemssh_launcher_log=$(umask 077; mktemp \"${TMPDIR:-/tmp}/chemssh-launcher.XXXXXX\")\n");
+    out.push_str(&detached_command(&effective_start_command(profile)));
     out.push_str("__chemssh_launcher_pid=$!\n");
-    out.push_str("set +e\n");
-    out.push_str("wait \"$__chemssh_launcher_pid\"\n");
-    out.push_str("__chemssh_launcher_status=$?\n");
-    out.push_str("set -e\n");
-    out.push_str("trap - INT TERM HUP\n");
-    out.push_str("__chemssh_launcher_cleanup\n");
-    out.push_str("exit \"$__chemssh_launcher_status\"\n");
+    out.push_str("printf 'ChemSSH detached pid=%s log=%s\\n' \"$__chemssh_launcher_pid\" \"$__chemssh_launcher_log\"\n");
+    out.push_str("exit 0\n");
     out
 }
 
@@ -53,6 +37,37 @@ pub fn assemble_kill_pid_command(pid: u32) -> String {
         String::new(),
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_command_quotes_start_script_and_redirects_all_stdio() {
+        let command =
+            detached_command("source .venv/bin/activate\nchemssh --config 'custom config.yaml'");
+        assert!(command.starts_with("nohup setsid sh -c "));
+        assert!(command.contains("</dev/null >\"$__chemssh_launcher_log\" 2>&1 &"));
+        assert!(command.contains("'\"'\"'"));
+        assert!(command.ends_with('\n'));
+    }
+
+    #[test]
+    fn remote_start_keeps_pre_start_in_bootstrap_and_does_not_install_session_traps() {
+        let mut profile = Profile::remote_defaults();
+        profile.pre_start_commands = "cd /opt/chemssh\nsource .venv/bin/activate".into();
+        profile.start_command = "chemssh --config config.yaml".into();
+
+        let command = assemble_remote_command(&profile, &[]);
+        let detached = command.find("nohup setsid sh -c ").unwrap();
+        let private_log = command
+            .find("$(umask 077; mktemp \"${TMPDIR:-/tmp}/chemssh-launcher.XXXXXX\")")
+            .unwrap();
+        assert!(private_log < detached);
+        assert!(!command.contains("trap "));
+        assert!(command.contains("</dev/null >\"$__chemssh_launcher_log\" 2>&1 &"));
+    }
 }
 
 pub fn assemble_check_port_command(profile: &Profile, proxy_env: &[EnvPair]) -> String {
@@ -196,15 +211,10 @@ fn write_proxy_exports(out: &mut String, proxy_env: &[EnvPair]) {
     }
 }
 
-fn background_last_command(command: &str) -> String {
-    let mut lines: Vec<String> = command
-        .trim_end_matches(['\r', '\n'])
-        .split('\n')
-        .map(ToString::to_string)
-        .collect();
-    if let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) {
-        lines[last].push_str(" &");
-        return format!("{}\n", lines.join("\n"));
-    }
-    "true &\n".to_string()
+fn detached_command(command: &str) -> String {
+    let command = command.trim_end_matches(['\r', '\n']);
+    format!(
+        "nohup setsid sh -c {} </dev/null >\"$__chemssh_launcher_log\" 2>&1 &\n",
+        shell_quote(command)
+    )
 }

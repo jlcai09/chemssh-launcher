@@ -97,15 +97,18 @@ mod tests {
         let cmd = assemble_remote_command(&p, &pairs);
 
         let set_e_pos = cmd.find("set -e\n").unwrap();
-        let export_pos = cmd.find("export http_proxy=http://127.0.0.1:43210\n").unwrap();
-        let pre_start_pos = cmd.find("cd /home/user/chemssh\n").unwrap();
-        let start_pos = cmd
-            .find("chemssh --config config.yaml --host 127.0.0.1 --port 8888 &")
+        let export_pos = cmd
+            .find("export http_proxy=http://127.0.0.1:43210\n")
             .unwrap();
+        let pre_start_pos = cmd.find("cd /home/user/chemssh\n").unwrap();
+        let start_pos = cmd.find("nohup setsid sh -c '").unwrap();
 
+        assert!(set_e_pos < start_pos);
         assert!(set_e_pos < export_pos);
         assert!(export_pos < pre_start_pos);
         assert!(pre_start_pos < start_pos);
+        assert!(cmd.contains("ChemSSH detached pid=%s log=%s"));
+        assert!(!cmd.contains("trap "));
     }
 
     #[test]

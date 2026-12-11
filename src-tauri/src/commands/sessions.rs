@@ -11,7 +11,7 @@ use core_session::{
 };
 use core_ssh::{
     assemble_local_command, fetch_local_identity, port_warning, remove_proxy_bridge,
-    write_proxy_bridge, HostKeyPolicy, KnownHostsVerifier, LocalTunnel, RemoteProcessHandle,
+    write_proxy_bridge, HostKeyPolicy, KnownHostsVerifier, LocalTunnel,
     ReverseProxyChannel, SshConnection, SshCredentials, SshError,
 };
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -193,7 +193,6 @@ pub(crate) enum SessionBackend {
         tunnel: Mutex<Option<LocalTunnel>>,
         reverse_proxy: Mutex<Option<ReverseProxyChannel>>,
         proxy_bridge_path: Mutex<Option<String>>,
-        remote_process: Mutex<Option<RemoteProcessHandle>>,
         security_token: Option<String>,
     },
     Local {
@@ -631,7 +630,7 @@ impl SessionManager {
                 };
                 session.stop_requested.store(true, Ordering::SeqCst);
                 match &session.backend {
-                    SessionBackend::Remote { .. } => cleanup_remote_backend(&session, false).await,
+                    SessionBackend::Remote { .. } => cleanup_remote_backend(&session).await,
                     SessionBackend::Local { child, .. } => {
                         if let Some(mut child) = child.lock().await.take() {
                             let _ = child.kill().await;
@@ -1431,7 +1430,6 @@ async fn start_remote_session(
             tunnel: Mutex::new(None),
             reverse_proxy: Mutex::new(None),
             proxy_bridge_path: Mutex::new(None),
-            remote_process: Mutex::new(None),
             security_token: security_token.clone(),
         },
         stop_requested: AtomicBool::new(false),
@@ -1486,7 +1484,6 @@ async fn finish_remote_startup(
         tunnel,
         reverse_proxy,
         proxy_bridge_path,
-        remote_process,
         ..
     } = &active.backend
     else {
@@ -1657,9 +1654,7 @@ async fn finish_remote_startup(
     }
     if !reusable_remote {
         match bounded_startup_ssh(connection.start_remote_chemssh(&profile, &proxy_env)).await {
-            Ok((handle, mut out_rx, exit_rx)) => {
-                *remote_process.lock().await = Some(handle);
-
+            Ok((_handle, mut out_rx, exit_rx)) => {
                 let log_mgr = Arc::clone(&sessions);
                 let launcher_logs = Arc::clone(&logs);
                 let pid_copy = profile.id.clone();
@@ -1683,14 +1678,14 @@ async fn finish_remote_startup(
                     }
                     match exit_res {
                         Ok(Ok(Some(0))) => {
-                            // Clean exit (for example backgrounded/reused remote service): keep tunnel & session alive.
+                            // Detached bootstrap exited successfully; health checks own liveness.
                             watch_state
                                 .sessions
                                 .push_log(
                                     &watch_session.profile_id,
                                     &watch_session.profile_name,
                                     &watch_state.launcher_logs,
-                                    "[session] remote launcher command exited cleanly; keeping SSH tunnel open",
+                                    "[session] detached remote bootstrap exited cleanly; health checks now track ChemSSH",
                                 )
                                 .await;
                         }
@@ -1714,7 +1709,8 @@ async fn finish_remote_startup(
                                     format!("[session] {msg}"),
                                 )
                                 .await;
-                            finish_failed_session(&watch_state, &watch_session, msg).await;
+                            // The service is already detached; an SSH channel failure is not
+                            // authority to terminate it. Health monitoring determines liveness.
                         }
                     }
                 });
@@ -1881,7 +1877,9 @@ async fn finish_failed_session_locked(state: &AppState, session: &Arc<ActiveSess
         ),
     )
     .await;
-    cleanup_remote_backend(session, true).await;
+    // Remote services are detached from the SSH channel; a transport/liveness failure must
+    // not be treated as an explicit user stop. The user stop command kills by API identity.
+    cleanup_remote_backend(session).await;
 }
 
 fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
@@ -2049,24 +2047,18 @@ fn spawn_pipe_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     });
 }
 
-async fn cleanup_remote_backend(session: &ActiveSession, stop_process: bool) {
+async fn cleanup_remote_backend(session: &ActiveSession) {
     let SessionBackend::Remote {
         connection,
         tunnel,
         reverse_proxy,
         proxy_bridge_path,
-        remote_process,
         ..
     } = &session.backend
     else {
         return;
     };
 
-    if let Some(proc_handle) = remote_process.lock().await.take() {
-        if stop_process {
-            proc_handle.stop();
-        }
-    }
     if let Some(t) = tunnel.lock().await.take() {
         t.close().await;
     }
@@ -2224,7 +2216,7 @@ pub async fn stop_session(state: State<'_, AppState>, profile_id: String) -> Res
                     .await;
                 let _ = connection.stop_remote_pid(ident.pid).await;
             }
-            cleanup_remote_backend(&session, true).await;
+            cleanup_remote_backend(&session).await;
         }
         SessionBackend::Local {
             profile,

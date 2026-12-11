@@ -119,8 +119,9 @@
             :model-value="activeTab(paneName)?.path || ''"
             @update:model-value="setPath(paneName, String($event))"
             @keydown.enter="commitPathEdit(paneName)"
-            @keydown.esc="pathEditing[paneName] = false"
-            @blur="pathEditing[paneName] = false"
+            @keydown.esc="cancelPathEdit(paneName)"
+            @change="normalizePathEdit(paneName)"
+            @blur="normalizePathEdit(paneName)"
           />
           <div
             v-else
@@ -760,6 +761,7 @@ import {
   type UploadConflictResolution,
   type UploadEntry
 } from '../uploadEntries'
+import { trimPathInput } from '../pathInput'
 import { locale, t } from '../i18n'
 import { appEvents } from '../appEvents'
 import { getTauriTransferProgress, isTauriRuntime, pickTauriDownloadTargets, tauriFileIconURL, uploadFormViaTauri } from '../tauriBridge'
@@ -1641,8 +1643,20 @@ function beginPathEdit(paneName: PaneName) {
 }
 
 function commitPathEdit(paneName: PaneName) {
-  pathEditing[paneName] = false
+  normalizePathEdit(paneName)
   void goPath(paneName)
+}
+
+function normalizePathEdit(paneName: PaneName) {
+  const tab = activeTab(paneName)
+  if (tab) tab.path = trimPathInput(tab.path)
+  pathEditing[paneName] = false
+}
+
+function cancelPathEdit(paneName: PaneName) {
+  const tab = activeTab(paneName)
+  if (tab) tab.path = tab.loadedPath || tab.path
+  pathEditing[paneName] = false
 }
 
 function localTab(path: string): FileTab {
