@@ -404,6 +404,9 @@ impl ActiveTerminal {
     }
 
     pub(crate) fn send_input(&self, data: Vec<u8>) -> SendInputResult {
+        if self.has_exited() {
+            return SendInputResult::Closed;
+        }
         match &self.endpoint {
             TerminalEndpoint::Pty { shell, .. } => shell.send_input(data),
             TerminalEndpoint::Mock { input_tx, .. } => {
@@ -1054,6 +1057,22 @@ mod tests {
         let replay = dead.wire_replay_after(0, false);
         assert_eq!(replay.events.len(), 1);
         assert_eq!(replay.events[0].kind, "exit");
+    }
+
+    #[tokio::test]
+    async fn exited_terminal_rejects_input() {
+        let mgr = TerminalManager::default();
+        let (active, mut input_rx, _resize_rx) = mgr.insert_mock("exited-input".into());
+
+        assert_eq!(active.send_input(b"before".to_vec()), SendInputResult::Sent);
+        assert_eq!(input_rx.recv().await, Some(b"before".to_vec()));
+
+        active.push_raw_exit(None, "connection lost".into());
+        assert_eq!(
+            active.send_input(b"after".to_vec()),
+            SendInputResult::Closed
+        );
+        assert!(input_rx.try_recv().is_err());
     }
 
     #[test]

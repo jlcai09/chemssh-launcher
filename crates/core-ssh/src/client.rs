@@ -40,6 +40,9 @@ const IDENTITY_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HAPPY_EYEBALLS_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const SSH_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_GLOBAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RSA_HASH_EXT_INFO_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS: usize = 8;
 
@@ -311,77 +314,75 @@ impl SshConnection {
             }
         };
 
-        let ssh_user = profile.ssh_user.trim();
-        let auth_result = match profile.auth_method.as_str() {
-            AUTH_PASSWORD => {
-                let password = credentials
-                    .password
-                    .as_deref()
-                    .ok_or_else(|| SshError::Auth("password is required".into()))?;
-                let first = handle
-                    .authenticate_password(ssh_user, password)
-                    .await
-                    .map_err(|e| SshError::Auth(format!("password authentication failed: {e}")))?;
-                match first {
-                    AuthResult::Success => AuthResult::Success,
-                    AuthResult::Failure {
-                        ref remaining_methods,
-                        ..
-                    } if remaining_methods.is_empty()
-                        || remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
-                    {
-                        authenticate_keyboard_interactive_password(
-                            &mut handle,
-                            ssh_user,
-                            password,
-                        )
-                        .await?
-                    }
-                    other => other,
-                }
-            }
-            AUTH_PRIVATE_KEY => {
-                let key_path = profile.private_key_path.trim();
-                if key_path.is_empty() {
-                    return Err(SshError::Auth("private key path is required".into()));
-                }
-                let resolved_path = expand_tilde_path(key_path);
-                let effective_passphrase = if profile.has_private_key_passphrase {
-                    credentials.private_key_passphrase.as_deref()
-                } else {
-                    credentials
-                        .private_key_passphrase
+        let auth_result = tokio::time::timeout(SSH_AUTH_TIMEOUT, async {
+            let ssh_user = profile.ssh_user.trim();
+            match profile.auth_method.as_str() {
+                AUTH_PASSWORD => {
+                    let password = credentials
+                        .password
                         .as_deref()
-                        .filter(|s| !s.is_empty())
-                };
-                let secret_key = load_secret_key(&resolved_path, effective_passphrase)
-                    .map_err(|e| SshError::Auth(format!("failed to load private key: {e}")))?;
-                let key_arc = Arc::new(secret_key);
-                if key_arc.algorithm().is_rsa() {
-                    authenticate_rsa_publickey_with_fallback(
-                        &mut handle,
-                        ssh_user,
-                        key_arc,
-                    )
-                    .await?
-                } else {
-                    handle
-                        .authenticate_publickey(
-                            ssh_user,
-                            PrivateKeyWithHashAlg::new(key_arc, None),
-                        )
+                        .ok_or_else(|| SshError::Auth("password is required".into()))?;
+                    let first = handle
+                        .authenticate_password(ssh_user, password)
                         .await
                         .map_err(|e| {
-                            SshError::Auth(format!("public key authentication failed: {e}"))
-                        })?
+                            SshError::Auth(format!("password authentication failed: {e}"))
+                        })?;
+                    match first {
+                        AuthResult::Success => Ok(AuthResult::Success),
+                        AuthResult::Failure {
+                            ref remaining_methods,
+                            ..
+                        } if remaining_methods.is_empty()
+                            || remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
+                        {
+                            authenticate_keyboard_interactive_password(
+                                &mut handle,
+                                ssh_user,
+                                password,
+                            )
+                            .await
+                        }
+                        other => Ok(other),
+                    }
                 }
+                AUTH_PRIVATE_KEY => {
+                    let key_path = profile.private_key_path.trim();
+                    if key_path.is_empty() {
+                        return Err(SshError::Auth("private key path is required".into()));
+                    }
+                    let resolved_path = expand_tilde_path(key_path);
+                    let effective_passphrase = if profile.has_private_key_passphrase {
+                        credentials.private_key_passphrase.as_deref()
+                    } else {
+                        credentials
+                            .private_key_passphrase
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                    };
+                    let secret_key = load_secret_key(&resolved_path, effective_passphrase)
+                        .map_err(|e| SshError::Auth(format!("failed to load private key: {e}")))?;
+                    let key_arc = Arc::new(secret_key);
+                    if key_arc.algorithm().is_rsa() {
+                        authenticate_rsa_publickey_with_fallback(&mut handle, ssh_user, key_arc)
+                            .await
+                    } else {
+                        handle
+                            .authenticate_publickey(
+                                ssh_user,
+                                PrivateKeyWithHashAlg::new(key_arc, None),
+                            )
+                            .await
+                            .map_err(|e| {
+                                SshError::Auth(format!("public key authentication failed: {e}"))
+                            })
+                    }
+                }
+                other => Err(SshError::Auth(format!("unsupported auth method: {other}"))),
             }
-            other => {
-                return Err(SshError::Auth(format!(
-                    "unsupported auth method: {other}"
-                )));
-            }
-        };
+        })
+        .await
+        .map_err(|_| SshError::Timeout(SSH_AUTH_TIMEOUT))??;
 
         if let AuthResult::Failure {
             remaining_methods,
@@ -743,10 +744,14 @@ impl SshConnection {
         host: &str,
         port: u16,
     ) -> Result<russh::Channel<client::Msg>, SshError> {
-        self.handle
-            .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
-            .await
-            .map_err(|e| SshError::Tunnel(format!("open direct-tcpip to {host}:{port}: {e}")))
+        tokio::time::timeout(
+            SSH_CHANNEL_OPEN_TIMEOUT,
+            self.handle
+                .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| SshError::Timeout(SSH_CHANNEL_OPEN_TIMEOUT))?
+        .map_err(|e| SshError::Tunnel(format!("open direct-tcpip to {host}:{port}: {e}")))
     }
 
     pub async fn fetch_remote_identity(
@@ -760,15 +765,20 @@ impl SshConnection {
     }
 
     async fn open_sftp_channel(&self) -> Result<russh::Channel<client::Msg>, SshError> {
-        let channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::Sftp(format!("open session channel: {e}")))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| SshError::Sftp(format!("request sftp subsystem: {e}")))?;
+        let channel = tokio::time::timeout(
+            SSH_CHANNEL_OPEN_TIMEOUT,
+            self.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| SshError::Timeout(SSH_CHANNEL_OPEN_TIMEOUT))?
+        .map_err(|e| SshError::Sftp(format!("open session channel: {e}")))?;
+        tokio::time::timeout(
+            SSH_GLOBAL_REQUEST_TIMEOUT,
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| SshError::Timeout(SSH_GLOBAL_REQUEST_TIMEOUT))?
+        .map_err(|e| SshError::Sftp(format!("request sftp subsystem: {e}")))?;
         Ok(channel)
     }
 
@@ -848,7 +858,13 @@ impl SshConnection {
         local_proxy_addr: String,
     ) -> Result<ReverseProxyChannel, SshError> {
         self.set_reverse_proxy_target(Some(local_proxy_addr));
-        match ReverseProxyChannel::start(Arc::clone(&self.handle)).await {
+        let start_result = tokio::time::timeout(
+            SSH_GLOBAL_REQUEST_TIMEOUT,
+            ReverseProxyChannel::start(Arc::clone(&self.handle)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(SshError::Timeout(SSH_GLOBAL_REQUEST_TIMEOUT)));
+        match start_result {
             Ok(channel) => Ok(channel),
             Err(err) => {
                 self.set_reverse_proxy_target(None);
@@ -876,36 +892,23 @@ impl SshConnection {
         let x11_forwarder = x11.map(X11ForwarderState::from_prepared);
         self.set_x11_forwarder(x11_forwarder);
 
-        let channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::Shell(format!("open shell channel: {e}")))?;
+        let channel = self.open_shell_channel("open shell channel").await?;
 
         let result = prepare_pty_channel(channel, cols, rows, term, x11).await;
         match result {
             Ok(prepared) => Ok((prepared, None)),
             Err(SshError::X11Timeout) if x11.is_some() => {
                 self.set_x11_forwarder(None);
-                let warn =
-                    "X11 forwarding timed out on remote SSH server; connected without X11"
-                        .to_string();
-                let retry_channel = self
-                    .handle
-                    .channel_open_session()
-                    .await
-                    .map_err(|e| SshError::Shell(format!("reopen shell channel: {e}")))?;
+                let warn = "X11 forwarding timed out on remote SSH server; connected without X11"
+                    .to_string();
+                let retry_channel = self.open_shell_channel("reopen shell channel").await?;
                 let prepared = prepare_pty_channel(retry_channel, cols, rows, term, None).await?;
                 Ok((prepared, Some(warn)))
             }
             Err(SshError::Shell(msg)) if x11.is_some() && msg.contains("X11") => {
                 self.set_x11_forwarder(None);
                 let warn = format!("{msg}; connected without X11");
-                let retry_channel = self
-                    .handle
-                    .channel_open_session()
-                    .await
-                    .map_err(|e| SshError::Shell(format!("reopen shell channel: {e}")))?;
+                let retry_channel = self.open_shell_channel("reopen shell channel").await?;
                 let prepared = prepare_pty_channel(retry_channel, cols, rows, term, None).await?;
                 Ok((prepared, Some(warn)))
             }
@@ -959,6 +962,16 @@ impl SshConnection {
             integration,
             x11_warning,
         })
+    }
+
+    async fn open_shell_channel(
+        &self,
+        operation: &str,
+    ) -> Result<russh::Channel<client::Msg>, SshError> {
+        tokio::time::timeout(SSH_CHANNEL_OPEN_TIMEOUT, self.handle.channel_open_session())
+            .await
+            .map_err(|_| SshError::Timeout(SSH_CHANNEL_OPEN_TIMEOUT))?
+            .map_err(|e| SshError::Shell(format!("{operation}: {e}")))
     }
 
     pub async fn query_shell_directory(&self, integration: &ShellIntegration) -> Option<String> {

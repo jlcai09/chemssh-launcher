@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
@@ -8,6 +9,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::client::SshClientHandler;
 use crate::SshError;
+
+const REVERSE_PROXY_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct LocalTunnel {
     pub local_addr: SocketAddr,
@@ -118,9 +121,11 @@ impl ReverseProxyChannel {
             return;
         }
         self.closed = true;
-        let _ = self
-            .handle
-            .cancel_tcpip_forward("127.0.0.1", self.assigned_port as u32)
-            .await;
+        let _ = tokio::time::timeout(
+            REVERSE_PROXY_CLOSE_TIMEOUT,
+            self.handle
+                .cancel_tcpip_forward("127.0.0.1", self.assigned_port as u32),
+        )
+        .await;
     }
 }
