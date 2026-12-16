@@ -30,6 +30,9 @@ const HEALTH_INTERVAL: Duration = Duration::from_millis(400);
 const CLEANUP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(3);
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(700);
+const SSH_LIVENESS_TIMEOUT: Duration = Duration::from_secs(4);
+const REMOTE_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const REMOTE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 static NEXT_OPEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn format_ssh_error(err: SshError) -> String {
@@ -792,7 +795,39 @@ pub async fn start_session(
                 state.sessions.activate(&profile.id).await;
                 return Ok(snapshot);
             }
-            return resume_or_reuse_session(&state, session.profile(), Arc::clone(&session)).await;
+            if should_reconnect_failed_remote_session(profile.is_local(), &snapshot) {
+                state
+                    .sessions
+                    .push_log(
+                        &profile.id,
+                        &profile.name,
+                        &state.launcher_logs,
+                        "[session] replacing failed remote connection before retry",
+                    )
+                    .await;
+                session.stop_requested.store(true, Ordering::SeqCst);
+                let _ = tokio::time::timeout(
+                    CLEANUP_IO_TIMEOUT,
+                    state.chemssh_bridge.close_for_profile(
+                        &profile.id,
+                        &state.sftp,
+                        &state.sftp_sync,
+                        &state.launcher_logs,
+                    ),
+                )
+                .await;
+                cleanup_remote_backend(&session).await;
+                let mut sessions = state.sessions.sessions.lock().await;
+                if sessions
+                    .get(&profile.id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
+                    sessions.remove(&profile.id);
+                }
+            } else {
+                return resume_or_reuse_session(&state, session.profile(), Arc::clone(&session))
+                    .await;
+            }
         }
     }
 
@@ -811,6 +846,10 @@ pub async fn start_session(
         )
         .await
     }
+}
+
+fn should_reconnect_failed_remote_session(is_local: bool, status: &SessionStatus) -> bool {
+    !is_local && status.running && status.phase == "failed"
 }
 
 const STARTUP_SSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1468,6 +1507,7 @@ async fn start_remote_session(
 
 async fn fail_remote_startup(active: &Arc<ActiveSession>, state: &AppState, msg: String) {
     finish_failed_session_locked(state, active, msg).await;
+    spawn_remote_session_reconnect(state.clone(), Arc::clone(active));
 }
 
 async fn finish_remote_startup(
@@ -1830,6 +1870,12 @@ fn spawn_health_check_task(
                         format!("[warn] health check: {msg}"),
                     )
                     .await;
+                if session.remote_connection().is_some() {
+                    finish_failed_session_locked(&state, &session, msg).await;
+                    drop(guard);
+                    spawn_remote_session_reconnect(state, session);
+                    return;
+                }
             }
         }
     });
@@ -1839,6 +1885,56 @@ async fn finish_failed_session(state: &AppState, session: &Arc<ActiveSession>, m
     let op = state.sessions.operation(&session.profile_id).await;
     let _guard = op.gate.lock().await;
     finish_failed_session_locked(state, session, msg).await;
+}
+
+fn spawn_remote_session_reconnect(state: AppState, session: Arc<ActiveSession>) {
+    tokio::spawn(async move {
+        let mut attempt = 1u32;
+        loop {
+            let multiplier = 1u32 << attempt.saturating_sub(1).min(3);
+            let delay = (REMOTE_RECONNECT_DELAY * multiplier).min(REMOTE_RECONNECT_MAX_DELAY);
+            tokio::time::sleep(delay).await;
+            if state.sessions.shutting_down.load(Ordering::SeqCst)
+                || !state.sessions.is_same_session(&session).await
+            {
+                return;
+            }
+            let status = session.status.lock().await.clone();
+            if status.running || status.phase != "failed" {
+                return;
+            }
+            let op = state.sessions.operation(&session.profile_id).await;
+            let cancel = op.cancel_start.subscribe();
+            let Ok(guard) = op.gate.clone().try_lock_owned() else {
+                continue;
+            };
+            let profile = session.profile().clone();
+            let security_token = session.security_token().map(str::to_owned);
+            state
+                .sessions
+                .push_log(
+                    &session.profile_id,
+                    &session.profile_name,
+                    &state.launcher_logs,
+                    format!("[session] reconnect attempt {attempt}"),
+                )
+                .await;
+            attempt = attempt.saturating_add(1);
+            if start_remote_session(
+                &state,
+                profile,
+                security_token,
+                Some(HostKeyPolicy::Strict),
+                guard,
+                cancel,
+            )
+            .await
+            .is_ok()
+            {
+                return;
+            }
+        }
+    });
 }
 
 async fn finish_failed_session_locked(state: &AppState, session: &Arc<ActiveSession>, msg: String) {
@@ -1897,7 +1993,20 @@ fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
                 .is_some_and(|connection| connection.is_closed())
             {
                 finish_failed_session(&state, &session, "SSH connection closed".into()).await;
+                spawn_remote_session_reconnect(state.clone(), Arc::clone(&session));
                 return;
+            }
+            if let Some(connection) = session.remote_connection() {
+                if !connection.probe_alive(SSH_LIVENESS_TIMEOUT).await {
+                    finish_failed_session(
+                        &state,
+                        &session,
+                        "SSH connection is no longer responsive".into(),
+                    )
+                    .await;
+                    spawn_remote_session_reconnect(state.clone(), Arc::clone(&session));
+                    return;
+                }
             }
             let snapshot = session.status.lock().await.clone();
             if !snapshot.running {
@@ -1929,6 +2038,7 @@ fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
                     "ChemSSH is no longer reachable".into(),
                 )
                 .await;
+                spawn_remote_session_reconnect(state.clone(), Arc::clone(&session));
                 return;
             }
         }
@@ -2396,6 +2506,36 @@ mod tests {
         assert!(cancellation.has_changed().unwrap());
         assert!(manager.lock_for_install("other-profile").await.is_err());
     }
+
+    #[test]
+    fn failed_remote_session_is_replaced_on_retry() {
+        let failed_remote = SessionStatus {
+            profile_id: "profile".into(),
+            name: "example-server".into(),
+            running: true,
+            forwarding: true,
+            forwarding_active: true,
+            open_seq: 1,
+            open_browser: false,
+            phase: "failed".into(),
+            url: String::new(),
+            local_url: String::new(),
+            warnings: Vec::new(),
+            local_proxy: LocalProxyStatus::default(),
+            last_error: Some("probe failed".into()),
+        };
+        assert!(should_reconnect_failed_remote_session(false, &failed_remote));
+        assert!(!should_reconnect_failed_remote_session(true, &failed_remote));
+
+        let mut starting = failed_remote.clone();
+        starting.phase = "starting".into();
+        assert!(!should_reconnect_failed_remote_session(false, &starting));
+
+        let mut stopped = failed_remote;
+        stopped.running = false;
+        assert!(!should_reconnect_failed_remote_session(false, &stopped));
+    }
+
 
     #[tokio::test]
     async fn session_logs_poll_initial_incremental_and_caught_up() {
