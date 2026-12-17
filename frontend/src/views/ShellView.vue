@@ -158,6 +158,7 @@ import { ElMessage } from 'element-plus'
 import { Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { api, formatBytes, postJSON } from '../api'
 import { iframeAllowForURL } from '../shellPermissions'
+import { chemsshProfileIDOf, findSessionTab, sessionTargetOf } from '../shellSessionTabs'
 import { isTauriRuntime } from '../tauriBridge'
 import { t } from '../i18n'
 import { cycleThemePreference } from '../theme'
@@ -383,32 +384,11 @@ function createTab(title: string, url: string, pinned = false, focus = true) {
   return tab.id
 }
 
-function chemsshProfileIDOf(url: string) {
-  if (!url || url === 'about:blank') return ''
-  try {
-    const parsed = new URL(url, window.location.origin)
-    const isLocal =
-      parsed.origin === window.location.origin ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost'
-    if (!isLocal) return ''
-    const parts = parsed.pathname.split('/').filter(Boolean)
-    const isChemssh =
-      (parsed.origin === window.location.origin && parsed.pathname === '/chemssh-wait') ||
-      parts[0] === 'chemssh' ||
-      parts[1] === 'chemssh'
-    if (!isChemssh) return ''
-    return parsed.searchParams.get('profile_id')?.trim() || ''
-  } catch {
-    return ''
-  }
-}
-
 function activate(id: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
   activeID.value = id
-  const profileID = chemsshProfileIDOf(tab.url)
+  const profileID = chemsshProfileIDOf(tab.url, window.location.origin)
   if (profileID) {
     void postJSON('/api/session/activate', { profile_id: profileID }).catch(() => {})
   }
@@ -532,18 +512,6 @@ function findTabByURL(url: string) {
 }
 
 // A waiting tab stands in for the ChemSSH page it is about to hand over to.
-function sessionTargetOf(url: string) {
-  try {
-    const parsed = new URL(url, window.location.origin)
-    if (parsed.origin === window.location.origin && parsed.pathname === '/chemssh-wait') {
-      return absoluteURL(parsed.searchParams.get('target') || '')
-    }
-  } catch {
-    // Fall through to the address as typed.
-  }
-  return absoluteURL(url)
-}
-
 function waitURLFor(status: { profile_id?: string; name?: string; open_seq?: number }, target: string) {
   const wait = new URL('/chemssh-wait', window.location.origin)
   wait.searchParams.set('profile_id', String(status.profile_id || ''))
@@ -553,24 +521,13 @@ function waitURLFor(status: { profile_id?: string; name?: string; open_seq?: num
   return wait.href
 }
 
-function waitProfileIDOf(url: string) {
-  try {
-    const parsed = new URL(url, window.location.origin)
-    if (parsed.origin === window.location.origin && parsed.pathname === '/chemssh-wait') {
-      return parsed.searchParams.get('profile_id') || ''
-    }
-  } catch {
-    // Ignore invalid URLs.
-  }
-  return ''
-}
-
 function openSessionTab(name: string, target: string, tabURL: string, profileID = '') {
   const finalTarget = absoluteURL(target)
-  const existing = tabs.find(
-    tab => sessionTargetOf(tab.url) === finalTarget || (profileID && waitProfileIDOf(tab.url) === profileID)
-  )
+  const existing = findSessionTab(tabs, finalTarget, profileID, window.location.origin)
   if (existing) {
+    if (sessionTargetOf(existing.url, window.location.origin) !== finalTarget) {
+      navigateTab(existing.id, tabURL)
+    }
     activate(existing.id)
     return
   }
@@ -595,7 +552,7 @@ function focusLauncherTab() {
 }
 
 function rememberClosedSessionTab(url: string) {
-  const finalURL = sessionTargetOf(url)
+  const finalURL = sessionTargetOf(url, window.location.origin)
   if (!currentSessionURL.value || finalURL !== currentSessionURL.value) return
   dismissedSessionURL.value = currentSessionURL.value
   dismissedSessionOpenSeq.value = currentSessionOpenSeq.value
