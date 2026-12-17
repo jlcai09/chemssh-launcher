@@ -423,23 +423,21 @@ impl SessionManager {
         line: impl Into<String>,
     ) {
         let raw = line.into();
-        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        let seq = {
-            let mut logs_map = self.profile_logs.lock().await;
-            let buf = logs_map
-                .entry(profile_id.to_string())
-                .or_insert_with(|| ProfileLogBuffer {
-                    base_seq: 0,
-                    lines: VecDeque::with_capacity(256),
-                });
-            buf.push(trimmed.clone())
-        };
+        let timestamp = LauncherLogStore::timestamp();
         let tx = self.ensure_log_tx(profile_id).await;
-        let _ = tx.send((seq, trimmed.clone()));
-        launcher_logs.push(format!("[{profile_name}] {trimmed}"));
+        let mut logs_map = self.profile_logs.lock().await;
+        let buf = logs_map
+            .entry(profile_id.to_string())
+            .or_insert_with(|| ProfileLogBuffer {
+                base_seq: 0,
+                lines: VecDeque::with_capacity(256),
+            });
+        for line in raw.trim_end_matches('\r').lines().filter(|line| !line.is_empty()) {
+            let entry = format!("{timestamp} {line}");
+            let seq = buf.push(entry.clone());
+            let _ = tx.send((seq, entry));
+            launcher_logs.push_at(&timestamp, &format!("[{profile_name}] {line}"));
+        }
     }
 
     pub async fn set_failure(&self, profile_id: &str, err: String) {
@@ -2536,6 +2534,29 @@ mod tests {
         assert!(!should_reconnect_failed_remote_session(false, &stopped));
     }
 
+    fn log_message(line: &str) -> &str {
+        let (stamp, message) = line.split_once("] ").unwrap();
+        assert_eq!(stamp.len(), 24);
+        chrono::NaiveDateTime::parse_from_str(stamp, "[%Y-%m-%d %H:%M:%S%.3f").unwrap();
+        message
+    }
+
+    #[tokio::test]
+    async fn session_logs_share_timestamps_with_background_and_replay() {
+        let mgr = SessionManager::default();
+        let logs = LauncherLogStore::default();
+        logs.push("standalone\r\n");
+        mgr.push_log("p1", "example-server", &logs, "first\r\nsecond\n").await;
+        let background = logs.snapshot();
+        assert_eq!(log_message(&background[0]), "standalone");
+        let session = mgr.logs("p1").await;
+        assert_eq!(session.len(), 2);
+        assert_eq!(session, mgr.logs_since("p1", 0).await.lines);
+        for (index, message) in ["first", "second"].iter().enumerate() {
+            assert_eq!(log_message(&session[index]), *message);
+            assert_eq!(background[index + 1], session[index].replace("] ", "] [example-server] "));
+        }
+    }
 
     #[tokio::test]
     async fn session_logs_poll_initial_incremental_and_caught_up() {
@@ -2553,7 +2574,9 @@ mod tests {
             .await;
 
         let initial = mgr.logs_since("p1", 0).await;
-        assert_eq!(initial.lines, vec!["line-1", "line-2"]);
+        assert_eq!(initial.lines.len(), 2);
+        assert_eq!(log_message(&initial.lines[0]), "line-1");
+        assert_eq!(log_message(&initial.lines[1]), "line-2");
         assert_eq!(initial.last_seq, 2);
         assert!(initial.reset);
 
@@ -2565,7 +2588,8 @@ mod tests {
         mgr.push_log("p1", "example-server", &launcher_logs, "line-3")
             .await;
         let delta = mgr.logs_since("p1", 2).await;
-        assert_eq!(delta.lines, vec!["line-3"]);
+        assert_eq!(delta.lines.len(), 1);
+        assert_eq!(log_message(&delta.lines[0]), "line-3");
         assert_eq!(delta.last_seq, 3);
         assert!(!delta.reset);
     }
@@ -2578,14 +2602,15 @@ mod tests {
         mgr.push_log("p2", "example-server", &launcher_logs, "before")
             .await;
         let (snapshot, last_seq, mut rx) = mgr.logs_snapshot_and_subscribe("p2").await;
-        assert_eq!(snapshot, vec!["before"]);
+        assert_eq!(log_message(&snapshot[0]), "before");
         assert_eq!(last_seq, 1);
 
         mgr.push_log("p2", "example-server", &launcher_logs, "after")
             .await;
         let (seq, line) = rx.recv().await.expect("live line received");
         assert_eq!(seq, 2);
-        assert_eq!(line, "after");
+        assert_eq!(log_message(&line), "after");
+        assert_eq!(mgr.logs("p2").await, vec![snapshot[0].clone(), line]);
     }
 
     #[test]

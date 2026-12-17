@@ -106,11 +106,30 @@ pub(crate) fn open_text_file_in_system(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        if let Ok(output) = Command::new("xdg-mime")
+            .args(["query", "default", "text/plain"])
+            .output()
+        {
+            let desktop = String::from_utf8_lossy(&output.stdout);
+            let desktop = desktop.trim();
+            if output.status.success() && desktop.ends_with(".desktop") {
+                if let Ok(uri) = url::Url::from_file_path(path) {
+                    if Command::new("gtk-launch")
+                        .args(["--", desktop, uri.as_str()])
+                        .status()
+                        .is_ok_and(|status| status.success())
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        for editor in ["gnome-text-editor", "gedit", "kate", "mousepad"] {
+            if Command::new(editor).arg(path).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err("No local text editor available".into())
     }
 }
 

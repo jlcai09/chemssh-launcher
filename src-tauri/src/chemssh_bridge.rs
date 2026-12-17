@@ -188,7 +188,7 @@ impl ChemSshBridgeManager {
         state: &AppState,
         session: Option<&Arc<ActiveSession>>,
     ) -> ChemSshBridgeCapabilities {
-        let Ok((profile, workspace_root)) = resolve_bridge_context(state, session, false).await
+        let Ok((profile, workspace_root, _)) = resolve_bridge_context(state, session, None).await
         else {
             return build_capabilities(false, false, false, "", "", false);
         };
@@ -216,10 +216,11 @@ impl ChemSshBridgeManager {
                 "chemssh service is not available; start forwarding first",
             ));
         };
-        let (profile, workspace_root) = resolve_bridge_context(state, Some(sess), true).await?;
+        let (profile, workspace_root, allow_outside_root) =
+            resolve_bridge_context(state, Some(sess), Some(raw_path)).await?;
 
         if profile.is_local() {
-            let local_path = validate_bridge_local_path(raw_path, &workspace_root)?;
+            let local_path = resolve_local_file(raw_path, &workspace_root, allow_outside_root)?;
             let local_str = local_path.display().to_string();
             if text_mode {
                 open_text_file_in_system(&local_path).map_err(|e| BridgeHttpError::new(502, e))?;
@@ -251,17 +252,17 @@ impl ChemSshBridgeManager {
             });
         }
 
-        let cleaned_remote = validate_bridge_remote_path(raw_path, &workspace_root)?;
+        let edit_root = remote_edit_root(&workspace_root, allow_outside_root)?;
+        let cleaned_remote = validate_bridge_remote_path(raw_path, edit_root)?;
         let sftp_session_id = self
             .ensure_sftp_session(state, sess, &profile, &workspace_root)
             .await?;
-        let cleaned_remote = validate_bridge_remote_path(&cleaned_remote, &workspace_root)?;
 
         let cache_path = match cache_sftp_file_for_open(
             state,
             &sftp_session_id,
             &cleaned_remote,
-            Some(&workspace_root),
+            Some(edit_root),
         )
         .await
         {
@@ -668,8 +669,8 @@ pub fn build_capabilities(
 async fn resolve_bridge_context(
     state: &AppState,
     session: Option<&Arc<ActiveSession>>,
-    require_workspace: bool,
-) -> Result<(Profile, String), BridgeHttpError> {
+    open_path: Option<&str>,
+) -> Result<(Profile, String, bool), BridgeHttpError> {
     let Some(sess) = session else {
         return Err(BridgeHttpError::new(
             503,
@@ -685,11 +686,19 @@ async fn resolve_bridge_context(
 
     let profile = sess.profile().clone();
     let cached_ws = clean_bridge_workspace(&profile, &sess.workspace_root().await);
-    if !cached_ws.is_empty() {
-        return Ok((profile, cached_ws));
+    let require_workspace = open_path.is_some();
+    let needs_permission = open_path.is_some_and(|path| {
+        if profile.is_local() {
+            validate_bridge_local_path(path, &cached_ws).is_err()
+        } else {
+            validate_bridge_remote_path(path, &cached_ws).is_err()
+        }
+    });
+    if !cached_ws.is_empty() && !needs_permission {
+        return Ok((profile, cached_ws, false));
     }
     if !require_workspace && !profile.is_local() {
-        return Ok((profile, String::new()));
+        return Ok((profile, String::new(), false));
     }
 
     let token = sess.security_token().map(str::to_string);
@@ -712,7 +721,10 @@ async fn resolve_bridge_context(
                         )
                         .await;
                     if !require_workspace {
-                        return Ok((profile, String::new()));
+                        return Ok((profile, String::new(), false));
+                    }
+                    if !cached_ws.is_empty() {
+                        return Ok((profile, cached_ws, false));
                     }
                     return Err(BridgeHttpError::new(503, err.to_string()));
                 }
@@ -721,7 +733,7 @@ async fn resolve_bridge_context(
         let ws = clean_local_workspace(&identity.workspace_root);
         if ws.is_empty() {
             if !require_workspace {
-                return Ok((profile, String::new()));
+                return Ok((profile, String::new(), false));
             }
             return Err(BridgeHttpError::new(
                 503,
@@ -744,7 +756,7 @@ async fn resolve_bridge_context(
                 format!("ChemSSH bridge local identity OK: workspace {ws}"),
             )
             .await;
-        return Ok((profile, ws));
+        return Ok((profile, ws, identity.allow_outside_root));
     }
 
     let Some(conn) = sess.remote_connection() else {
@@ -781,7 +793,7 @@ async fn resolve_bridge_context(
             format!("ChemSSH bridge identity OK: workspace {ws}"),
         )
         .await;
-    Ok((profile, ws))
+    Ok((profile, ws, identity.allow_outside_root))
 }
 
 fn clean_bridge_workspace(profile: &Profile, value: &str) -> String {
@@ -841,6 +853,23 @@ pub fn clean_remote_path(value: &str) -> String {
     }
 }
 
+fn remote_edit_root(
+    workspace_root: &str,
+    allow_outside_root: bool,
+) -> Result<&str, BridgeHttpError> {
+    if !workspace_root.starts_with('/') {
+        return Err(BridgeHttpError::new(
+            503,
+            "ChemSSH workspace root must be absolute",
+        ));
+    }
+    Ok(if allow_outside_root {
+        "/"
+    } else {
+        workspace_root
+    })
+}
+
 pub fn validate_bridge_remote_path(
     remote_path: &str,
     workspace_root: &str,
@@ -872,6 +901,24 @@ pub fn validate_bridge_remote_path(
         403,
         "remote path is outside the active ChemSSH workspace",
     ))
+}
+
+fn resolve_local_file(
+    value: &str,
+    workspace_root: &str,
+    allow_outside_root: bool,
+) -> Result<PathBuf, BridgeHttpError> {
+    let path = Path::new(value.trim());
+    let candidate =
+        if allow_outside_root && path.is_absolute() && Path::new(workspace_root).is_absolute() {
+            lexical_clean_path(path)
+        } else {
+            validate_bridge_local_path(value, workspace_root)?
+        };
+    if !candidate.is_file() {
+        return Err(BridgeHttpError::new(404, "local file not found"));
+    }
+    Ok(candidate)
 }
 
 pub fn validate_bridge_local_path(
@@ -1002,6 +1049,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn remote_edit_scope_matches_service_policy() {
+        let root = "/home/user/project";
+        let outside = "/data/input.xyz";
+        let restricted = remote_edit_root(root, false).unwrap();
+        assert_eq!(
+            validate_bridge_remote_path(outside, restricted)
+                .unwrap_err()
+                .status,
+            403
+        );
+        let allowed = remote_edit_root(root, true).unwrap();
+        assert_eq!(
+            validate_bridge_remote_path(outside, allowed).unwrap(),
+            outside
+        );
+        assert!(validate_bridge_remote_path("relative.xyz", allowed).is_err());
+        assert!(remote_edit_root("", true).is_err());
+    }
+
+    #[test]
     fn validates_remote_paths_within_workspace() {
         assert_eq!(
             validate_bridge_remote_path("/home/user/project", "/home/user/project").unwrap(),
@@ -1033,6 +1100,23 @@ mod tests {
         let missing_root =
             validate_bridge_remote_path("/home/user/project/input.inp", "").unwrap_err();
         assert_eq!(missing_root.status, 503);
+    }
+
+    #[test]
+    fn outside_local_open_requires_explicit_permission_and_an_existing_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("ws");
+        let file = dir.path().join("input.txt");
+        std::fs::write(&file, "input").unwrap();
+        let root = root.to_string_lossy();
+        let path = file.to_string_lossy();
+        assert_eq!(
+            resolve_local_file(&path, &root, false).unwrap_err().status,
+            403
+        );
+        assert_eq!(resolve_local_file(&path, &root, true).unwrap(), file);
+        assert!(resolve_local_file("../input.txt", &root, true).is_err());
+        assert!(resolve_local_file(&dir.path().to_string_lossy(), &root, true).is_err());
     }
 
     #[test]

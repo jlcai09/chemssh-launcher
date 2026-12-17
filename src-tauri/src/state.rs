@@ -29,7 +29,20 @@ pub struct LauncherLogStore {
 impl LauncherLogStore {
     pub fn push(&self, line: impl Into<String>) {
         let raw = line.into();
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let timestamp = Self::timestamp();
+        for line in raw.lines() {
+            self.push_at(&timestamp, line);
+        }
+    }
+
+    pub(crate) fn timestamp() -> String {
+        chrono::Local::now()
+            .format("[%Y-%m-%d %H:%M:%S%.3f]")
+            .to_string()
+    }
+
+    pub(crate) fn push_at(&self, timestamp: &str, line: &str) {
+        let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             return;
         }
@@ -37,7 +50,7 @@ impl LauncherLogStore {
             while guard.len() >= MAX_LAUNCHER_LOG_LINES {
                 guard.pop_front();
             }
-            guard.push_back(trimmed.to_string());
+            guard.push_back(format!("{timestamp} {trimmed}"));
         }
     }
 

@@ -192,6 +192,8 @@ pub struct ChemSshIdentity {
     #[serde(default)]
     pub workspace_root: String,
     #[serde(default)]
+    pub allow_outside_root: bool,
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub port: u16,
@@ -1603,6 +1605,10 @@ mod tests {
         assert_eq!(ident.pid, 9001);
         assert_eq!(ident.scheduler, "slurm");
         assert_eq!(ident.workspace_root, "/home/user/project");
+        assert!(!ident.allow_outside_root);
+        let unrestricted: ChemSshIdentity =
+            serde_json::from_str(r#"{"app":"chemssh","allow_outside_root":true}"#).unwrap();
+        assert!(unrestricted.allow_outside_root);
     }
 
     #[tokio::test]
