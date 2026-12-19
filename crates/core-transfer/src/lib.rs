@@ -55,10 +55,15 @@ impl TransferError {
 /// Reports whether a `russh-sftp` error reflects a broken/timed-out SSH transport
 /// (recoverable via reconnect) rather than a server-side SFTP status rejection.
 pub fn is_sftp_transport_error(err: &russh_sftp::client::error::Error) -> bool {
-    !matches!(
-        err,
-        russh_sftp::client::error::Error::Status(_) | russh_sftp::client::error::Error::Limited(_)
-    )
+    use russh_sftp::{client::error::Error, protocol::StatusCode};
+    match err {
+        Error::Status(status) => matches!(
+            status.status_code,
+            StatusCode::NoConnection | StatusCode::ConnectionLost
+        ),
+        Error::Limited(_) => false,
+        _ => true,
+    }
 }
 
 pub fn sftp_err(
@@ -272,6 +277,15 @@ mod tests {
         });
         assert!(!is_sftp_transport_error(&status_err));
         assert!(!sftp_err("stat /home/user/a", status_err.clone()).is_transport_error());
+        for status_code in [StatusCode::NoConnection, StatusCode::ConnectionLost] {
+            let err = SftpClientErr::Status(Status {
+                id: 1,
+                status_code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            });
+            assert!(is_sftp_transport_error(&err));
+        }
 
         let closed_err = SftpClientErr::UnexpectedBehavior("session closed".into());
         assert!(is_sftp_transport_error(&closed_err));

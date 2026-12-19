@@ -81,7 +81,7 @@
           {{ primaryLabel }}
         </el-button>
         <el-button :disabled="busy || !status?.installed" @click="repair">{{ t('launcher.installerRepair') }}</el-button>
-        <el-button v-if="phase === 'done' || (status?.installed && status.action === 'up_to_date')" :disabled="busy" @click="apply">
+        <el-button v-if="phase === 'done' || (status?.installed && (status.action === 'up_to_date' || status.action === 'ahead'))" :disabled="busy" @click="apply">
           {{ t('launcher.installerApply') }}
         </el-button>
       </div>
@@ -119,7 +119,7 @@ interface InstallerCheck {
   installed: boolean
   installed_version: string
   latest_version: string
-  action: 'install' | 'repair' | 'update_fast' | 'update_full' | 'up_to_date'
+  action: 'install' | 'repair' | 'update_fast' | 'update_full' | 'up_to_date' | 'ahead'
   deps_changed: boolean
   venv_ok: boolean
 }
@@ -174,7 +174,9 @@ let nextLine = 0
 let requestGen = 0
 
 const busy = computed(() => starting.value || phase.value === 'running')
-const canRun = computed(() => !!status.value && status.value.action !== 'up_to_date')
+const canRun = computed(
+  () => !!status.value && status.value.action !== 'up_to_date' && status.value.action !== 'ahead'
+)
 
 const primaryLabel = computed(() => {
   if (busy.value) return t('launcher.installerRunning')
@@ -194,6 +196,7 @@ const summary = computed(() => {
     case 'update_fast': return t('launcher.installerUpdateFast', params)
     case 'update_full': return t('launcher.installerUpdateFull', params)
     case 'repair': return t('launcher.installerRepairNeeded', params)
+    case 'ahead': return t('launcher.installerAhead', params)
     default: return t('launcher.installerUpToDate', params)
   }
 })
@@ -299,7 +302,7 @@ async function run(mode: 'auto' | 'repair') {
     const result = await withHostKey<InstallerCheck>('/api/installer/run', payload({ mode }))
     if (gen !== requestGen || props.profileId !== reqProfileId) return
     status.value = result
-    if (result.action === 'up_to_date') {
+    if (result.action === 'up_to_date' || result.action === 'ahead') {
       phase.value = 'idle'
       return
     }
@@ -317,8 +320,16 @@ async function run(mode: 'auto' | 'repair') {
 }
 
 async function repair() {
+  const s = status.value
+  const message =
+    s?.action === 'ahead'
+      ? t('launcher.installerRepairAheadConfirm', {
+          installed: s.installed_version || '-',
+          latest: s.latest_version
+        })
+      : t('launcher.installerRepairConfirm')
   try {
-    await ElMessageBox.confirm(t('launcher.installerRepairConfirm'), t('launcher.installerRepair'), { type: 'warning' })
+    await ElMessageBox.confirm(message, t('launcher.installerRepair'), { type: 'warning' })
   } catch {
     return
   }

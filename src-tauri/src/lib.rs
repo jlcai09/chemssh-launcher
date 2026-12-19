@@ -211,6 +211,8 @@ fn setup_system_tray(app: &tauri::App) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    commands::updater::wait_for_previous_launcher();
     let app_state = AppState::new_default().expect("failed to initialize launcher state");
     let reveal_state = WindowRevealState::default();
     let fallback_flag = Arc::clone(&reveal_state.revealed);
@@ -292,6 +294,8 @@ pub fn run() {
                         .build()?;
                     if window_config.label == "main" {
                         apply_initial_window_bounds(&built, saved_bounds.as_ref());
+                        #[cfg(target_os = "windows")]
+                        install_webview2_reload_guard(&built);
                     }
                 }
             }
@@ -394,12 +398,15 @@ pub fn run() {
             commands::installer::installer_status,
             commands::installer::installer_apply_profile,
             commands::updater::check_launcher_update,
+            commands::updater::open_launcher_release,
             commands::updater::get_launcher_update_progress,
+            commands::updater::download_launcher_update,
             commands::updater::install_launcher_update,
             commands::sessions::start_session,
             commands::sessions::activate_session,
             commands::sessions::pause_forwarding,
             commands::sessions::stop_session,
+            commands::sessions::check_session_reload,
             commands::sessions::get_session_status,
             commands::sessions::list_session_statuses,
             commands::sessions::get_session_logs,
@@ -501,6 +508,93 @@ pub fn run() {
     });
 }
 
+#[cfg(any(target_os = "windows", test))]
+const VK_R: u32 = 0x52;
+#[cfg(any(target_os = "windows", test))]
+const VK_F5: u32 = 0x74;
+#[cfg(target_os = "windows")]
+const VK_SHIFT_KEY: i32 = 0x10;
+#[cfg(target_os = "windows")]
+const VK_CONTROL_KEY: i32 = 0x11;
+#[cfg(target_os = "windows")]
+const VK_MENU_KEY: i32 = 0x12;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadShortcutAction {
+    Pass,
+    BlockOnly,
+    ReloadActiveTab,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_reload_shortcut(vkey: u32, ctrl: bool, shift: bool, alt: bool) -> ReloadShortcutAction {
+    if alt {
+        return ReloadShortcutAction::Pass;
+    }
+    if vkey == VK_F5 {
+        return ReloadShortcutAction::ReloadActiveTab;
+    }
+    if vkey == VK_R && ctrl {
+        return if shift {
+            ReloadShortcutAction::ReloadActiveTab
+        } else {
+            ReloadShortcutAction::BlockOnly
+        };
+    }
+    ReloadShortcutAction::Pass
+}
+
+#[cfg(target_os = "windows")]
+fn install_webview2_reload_guard(window: &tauri::WebviewWindow) {
+    use tauri::Emitter;
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+
+    let emit_window = window.clone();
+    let _ = window.with_webview(move |webview| {
+        let controller = webview.controller();
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_ctrl, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+            let mut vkey = 0u32;
+            unsafe {
+                args.KeyEventKind(&mut kind)?;
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+                args.VirtualKey(&mut vkey)?;
+                let ctrl = GetKeyState(VK_CONTROL_KEY) < 0;
+                let shift = GetKeyState(VK_SHIFT_KEY) < 0;
+                let alt = GetKeyState(VK_MENU_KEY) < 0;
+                match classify_reload_shortcut(vkey, ctrl, shift, alt) {
+                    ReloadShortcutAction::Pass => {}
+                    ReloadShortcutAction::BlockOnly => {
+                        args.SetHandled(true)?;
+                    }
+                    ReloadShortcutAction::ReloadActiveTab => {
+                        args.SetHandled(true)?;
+                        let _ = emit_window.emit("chemssh-shell:reload-active-tab", ());
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+        }
+    });
+}
+
 #[cfg(test)]
 mod window_bounds_tests {
     use super::*;
@@ -554,5 +648,33 @@ mod window_bounds_tests {
         // Normal restore bounds under maximized state are preserved
         let healthy = compute_default_restore_bounds(0, 0, 1920, 1040, true);
         assert!(!is_likely_maximized_snapshot(&healthy, 1920, 1040));
+    }
+
+    #[test]
+    fn classifies_reload_shortcuts_for_webview_guard() {
+        assert_eq!(
+            classify_reload_shortcut(VK_F5, false, false, false),
+            ReloadShortcutAction::ReloadActiveTab
+        );
+        assert_eq!(
+            classify_reload_shortcut(VK_F5, true, false, false),
+            ReloadShortcutAction::ReloadActiveTab
+        );
+        assert_eq!(
+            classify_reload_shortcut(VK_R, true, true, false),
+            ReloadShortcutAction::ReloadActiveTab
+        );
+        assert_eq!(
+            classify_reload_shortcut(VK_R, true, false, false),
+            ReloadShortcutAction::BlockOnly
+        );
+        assert_eq!(
+            classify_reload_shortcut(VK_R, false, false, false),
+            ReloadShortcutAction::Pass
+        );
+        assert_eq!(
+            classify_reload_shortcut(VK_F5, false, false, true),
+            ReloadShortcutAction::Pass
+        );
     }
 }

@@ -137,9 +137,9 @@ async fn send_with_header_idle(
     }
 }
 
-// Self-healing guard copied from the Go proxy: a transient dynamic-import failure
-// while ChemSSH finishes booting reloads the iframe once automatically.
-const CHEMSSH_IMPORT_RELOADER_SCRIPT: &str = r#"<script>(function(){if(sessionStorage.getItem('__chemsshReloaded')){sessionStorage.removeItem('__chemsshReloaded');return;}var reloaded=false;function isImportError(ev){var msg=(ev&&ev.message)||'';if(/Failed to fetch dynamically imported module/.test(msg))return true;if(ev&&ev.error&&/Failed to fetch dynamically imported module/.test(ev.error.message||''))return true;return false;}window.addEventListener('error',function(ev){if(reloaded)return;if(!isImportError(ev))return;reloaded=true;try{sessionStorage.setItem('__chemsshReloaded','1');}catch(e){}try{window.location.reload();}catch(e){}},{capture:true});window.addEventListener('unhandledrejection',function(ev){if(reloaded)return;var msg=(ev&&ev.reason&&(ev.reason.message||ev.reason))||'';if(/Failed to fetch dynamically imported module/.test(String(msg))){reloaded=true;try{sessionStorage.setItem('__chemsshReloaded','1');}catch(e){}try{window.location.reload();}catch(e){}}},{capture:true});})();</script>"#;
+// Recover one transient module failure and a page that stayed empty after the
+// WebView was resumed. The parent performs the SSH reachability check first.
+const CHEMSSH_IMPORT_RELOADER_SCRIPT: &str = r#"<script>(function(){if(sessionStorage.getItem('__chemsshReloaded')){sessionStorage.removeItem('__chemsshReloaded');return;}var reloaded=false,asked=false;function reload(){if(reloaded)return;reloaded=true;try{sessionStorage.setItem('__chemsshReloaded','1');}catch(e){}try{window.location.reload();}catch(e){}}function isImportError(ev){var msg=(ev&&ev.message)||'';if(/Failed to fetch dynamically imported module/.test(msg))return true;if(ev&&ev.error&&/Failed to fetch dynamically imported module/.test(ev.error.message||''))return true;return false;}function askParent(){if(asked||reloaded||window.parent===window)return;var root=document.querySelector('#app');if(!root||root.childElementCount)return;asked=true;var channel=typeof MessageChannel==='function'?new MessageChannel():null;var target='*';try{target=new URL(document.referrer).origin||'*';}catch(e){}if(channel){channel.port1.onmessage=function(ev){if(ev.data===true)reload();};window.parent.postMessage({type:'chemssh-launcher:blank-page',url:window.location.href},target,[channel.port2]);}else{window.parent.postMessage({type:'chemssh-launcher:blank-page',url:window.location.href},target);}}window.addEventListener('error',function(ev){if(isImportError(ev))reload();},{capture:true});window.addEventListener('unhandledrejection',function(ev){var msg=(ev&&ev.reason&&(ev.reason.message||ev.reason))||'';if(/Failed to fetch dynamically imported module/.test(String(msg)))reload();});window.addEventListener('pageshow',function(){setTimeout(askParent,1500);});window.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')setTimeout(askParent,1500);});setTimeout(askParent,5000);})();</script>"#;
 
 const CHEMSSH_LOADING_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
@@ -1532,6 +1532,7 @@ mod tests {
             forwarding_active: true,
             open_seq: 3,
             open_browser: true,
+            auto_reconnected: false,
             phase: "ready".into(),
             url: session_proxy_url(&proxy_base, &profile, 3),
             local_url: profile.browser_url(),
@@ -1718,6 +1719,7 @@ mod tests {
             forwarding_active: true,
             open_seq: 1,
             open_browser: true,
+            auto_reconnected: false,
             phase: "ready".into(),
             url: session_proxy_url(&proxy_base, &profile, 1),
             local_url: profile.browser_url(),

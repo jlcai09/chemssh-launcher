@@ -16,6 +16,24 @@ import {
   tauriFileIconURL,
 } from '../src/tauriBridge.ts'
 
+test('manual download opens the fixed launcher release without passing a URL', () => {
+  assert.deepEqual(resolveTauriCommand('/api/updater/open-release', 'POST', { url: 'https://example.com' }), {
+    command: 'open_launcher_release',
+  })
+})
+
+test('downloading an update is distinct from confirming a verified restart', () => {
+  const body = { download_url: 'https://example.com/launcher.exe', sha256: 'a'.repeat(64), total_size: 123 }
+  assert.deepEqual(resolveTauriCommand('/api/updater/download', 'POST', body), {
+    command: 'download_launcher_update',
+    args: { downloadUrl: body.download_url, sha256: body.sha256, totalSize: 123 },
+  })
+  assert.deepEqual(resolveTauriCommand('/api/updater/install', 'POST', body), {
+    command: 'install_launcher_update',
+    args: { sha256: body.sha256 },
+  })
+})
+
 test('maps profile CRUD and secret-safe routes to Tauri commands', () => {
   assert.deepEqual(resolveTauriCommand('/api/profiles', 'GET'), {
     command: 'list_profiles',
@@ -77,6 +95,10 @@ test('maps session, terminal, SFTP, local FS, and transfer routes to Tauri comma
   assert.deepEqual(resolveTauriCommand('/api/session/activate', 'POST', { id: 'p1' }), {
     command: 'activate_session',
     args: { profileId: 'p1' },
+  })
+  assert.deepEqual(resolveTauriCommand('/api/session/check-reload', 'POST', { profile_id: 'p1', offline: true }), {
+    command: 'check_session_reload',
+    args: { profileId: 'p1', offline: true },
   })
   assert.deepEqual(
     resolveTauriCommand('/api/session/shell/open', 'POST', {
@@ -177,6 +199,32 @@ test('tauriFileIconURL encodes name, is_dir, and size parameters', () => {
   assert.match(url, /\/icon\?name=script\.py&is_dir=0&size=16$/)
   const dirUrl = tauriFileIconURL('folder', true, 32)
   assert.match(dirUrl, /\/icon\?name=folder&is_dir=1&size=32$/)
+})
+
+test('SFTP list propagates transport loss from realpath but allows a path fallback for status errors', async () => {
+  const previousWindow = globalThis.window
+  const calls = []
+  let lost = true
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async command => {
+        calls.push(command)
+        if (command === 'sftp_realpath') throw JSON.stringify({ error: 'failed', transport_lost: lost })
+        return []
+      },
+    },
+  }
+  try {
+    const path = '/api/sftp/list?session=s1&path=%2Fhome%2Fuser'
+    await assert.rejects(invokeApi(path), error => parseTauriInvokeError(error).transportLost)
+    assert.deepEqual(calls, ['sftp_realpath'])
+    lost = false
+    assert.deepEqual(await invokeApi(path), { path: '/home/user', entries: [] })
+    assert.deepEqual(calls, ['sftp_realpath', 'sftp_realpath', 'sftp_list'])
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
 })
 
 test('parseTauriInvokeError extracts transport_lost flag cleanly without breaking non-transport errors', () => {

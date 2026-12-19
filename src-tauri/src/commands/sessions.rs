@@ -78,6 +78,7 @@ pub struct SessionStatus {
     pub forwarding_active: bool,
     pub open_seq: u64,
     pub open_browser: bool,
+    pub auto_reconnected: bool,
     pub phase: String,
     pub url: String,
     pub local_url: String,
@@ -481,6 +482,13 @@ impl SessionManager {
         *self.active_profile_id.lock().await = Some(profile_id.to_string());
     }
 
+    pub async fn activate_if_none(&self, profile_id: &str) {
+        let mut active = self.active_profile_id.lock().await;
+        if active.is_none() {
+            *active = Some(profile_id.to_string());
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn insert_active_for_test(
         &self,
@@ -841,6 +849,7 @@ pub async fn start_session(
             host_key_policy,
             guard,
             cancel,
+            false,
         )
         .await
     }
@@ -872,6 +881,7 @@ async fn resume_or_reuse_session(
     if snapshot.forwarding_active && snapshot.phase == "ready" {
         let mut st = session.status.lock().await;
         st.open_seq = NEXT_OPEN_SEQ.fetch_add(1, Ordering::SeqCst);
+        st.auto_reconnected = false;
         st.url = session_proxy_url(&state.proxy_base_url, profile, st.open_seq);
         st.local_url = profile.browser_url();
         let snapshot = st.clone();
@@ -1084,6 +1094,7 @@ async fn start_local_session(
             forwarding_active: true,
             open_seq,
             open_browser: profile.open_browser,
+            auto_reconnected: false,
             phase: "ready".into(),
             url: proxy_url,
             local_url: browser_url,
@@ -1198,6 +1209,7 @@ async fn start_local_session(
         forwarding_active: true,
         open_seq,
         open_browser: profile.open_browser,
+        auto_reconnected: false,
         phase: "starting".into(),
         url: proxy_url,
         local_url: browser_url,
@@ -1341,6 +1353,7 @@ async fn start_remote_session(
     host_key_policy: Option<HostKeyPolicy>,
     guard: OwnedMutexGuard<()>,
     mut cancel: watch::Receiver<u64>,
+    auto_reconnect: bool,
 ) -> Result<SessionStatus, String> {
     state
         .chemssh_bridge
@@ -1446,6 +1459,7 @@ async fn start_remote_session(
         forwarding_active: false,
         open_seq,
         open_browser: profile.open_browser,
+        auto_reconnected: auto_reconnect,
         phase: "starting".into(),
         url: proxy_url,
         local_url: browser_url,
@@ -1492,7 +1506,11 @@ async fn start_remote_session(
         .lock()
         .await
         .insert(profile.id.clone(), Arc::clone(&active));
-    state.sessions.activate(&profile.id).await;
+    if auto_reconnect {
+        state.sessions.activate_if_none(&profile.id).await;
+    } else {
+        state.sessions.activate(&profile.id).await;
+    }
 
     let state = state.clone();
     tokio::spawn(async move {
@@ -1778,6 +1796,7 @@ fn prepare_health_attempt(status: &mut SessionStatus, state: &AppState, profile:
     status.forwarding = true;
     status.forwarding_active = true;
     status.open_seq = NEXT_OPEN_SEQ.fetch_add(1, Ordering::SeqCst);
+    status.auto_reconnected = false;
     status.url = session_proxy_url(&state.proxy_base_url, profile, status.open_seq);
     status.local_url = profile.browser_url();
     status.phase = "starting".into();
@@ -1925,6 +1944,7 @@ fn spawn_remote_session_reconnect(state: AppState, session: Arc<ActiveSession>) 
                 Some(HostKeyPolicy::Strict),
                 guard,
                 cancel,
+                true,
             )
             .await
             .is_ok()
@@ -2374,6 +2394,57 @@ pub async fn stop_session(state: State<'_, AppState>, profile_id: String) -> Res
     Ok(())
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionReloadCheck {
+    Local,
+    Reachable,
+    Unreachable,
+    Inactive,
+}
+
+fn remote_reload_blocker(status: &SessionStatus) -> Option<SessionReloadCheck> {
+    match status.phase.as_str() {
+        "paused" | "stopped" => Some(SessionReloadCheck::Inactive),
+        // The waiting page polls the launcher before the tunnel is ready.
+        "starting" if status.running => None,
+        "ready" if status.running && status.forwarding => None,
+        _ => Some(SessionReloadCheck::Unreachable),
+    }
+}
+
+/// Only a manual reload probes the transport. Status polling stays cheap and
+/// the liveness monitor retains ownership of teardown and reconnection.
+#[tauri::command]
+pub async fn check_session_reload(
+    state: State<'_, AppState>,
+    profile_id: String,
+    offline: bool,
+) -> Result<SessionReloadCheck, String> {
+    let sessions = &state.sessions;
+    let session = sessions.sessions.lock().await.get(&profile_id).cloned();
+    let Some(session) = session else {
+        return Ok(SessionReloadCheck::Inactive);
+    };
+    let Some(connection) = session.remote_connection() else {
+        return Ok(SessionReloadCheck::Local);
+    };
+    if offline {
+        return Ok(SessionReloadCheck::Unreachable);
+    }
+    if let Some(reason) = remote_reload_blocker(&*session.status.lock().await) {
+        return Ok(reason);
+    }
+    if !connection.probe_alive(SSH_LIVENESS_TIMEOUT).await
+        || !sessions.is_same_session(&session).await
+        || session.stop_requested.load(Ordering::SeqCst)
+    {
+        return Ok(SessionReloadCheck::Unreachable);
+    }
+    let status = session.status.lock().await;
+    Ok(remote_reload_blocker(&status).unwrap_or(SessionReloadCheck::Reachable))
+}
+
 #[tauri::command]
 pub async fn get_session_status(
     state: State<'_, AppState>,
@@ -2505,9 +2576,8 @@ mod tests {
         assert!(manager.lock_for_install("other-profile").await.is_err());
     }
 
-    #[test]
-    fn failed_remote_session_is_replaced_on_retry() {
-        let failed_remote = SessionStatus {
+    fn failed_remote_status() -> SessionStatus {
+        SessionStatus {
             profile_id: "profile".into(),
             name: "example-server".into(),
             running: true,
@@ -2515,13 +2585,45 @@ mod tests {
             forwarding_active: true,
             open_seq: 1,
             open_browser: false,
+            auto_reconnected: false,
             phase: "failed".into(),
             url: String::new(),
             local_url: String::new(),
             warnings: Vec::new(),
             local_proxy: LocalProxyStatus::default(),
             last_error: Some("probe failed".into()),
-        };
+        }
+    }
+
+    #[test]
+    fn reload_distinguishes_lost_transport_from_paused_and_starting_sessions() {
+        let mut status = failed_remote_status();
+        reset_status(&mut status, "failed", Some("SSH connection closed".into()));
+        assert_eq!(
+            remote_reload_blocker(&status),
+            Some(SessionReloadCheck::Unreachable)
+        );
+        status.phase = "stopped".into();
+        assert_eq!(
+            remote_reload_blocker(&status),
+            Some(SessionReloadCheck::Inactive)
+        );
+        status.running = true;
+        status.phase = "paused".into();
+        assert_eq!(
+            remote_reload_blocker(&status),
+            Some(SessionReloadCheck::Inactive)
+        );
+        status.phase = "starting".into();
+        assert_eq!(remote_reload_blocker(&status), None);
+        status.phase = "ready".into();
+        status.forwarding = true;
+        assert_eq!(remote_reload_blocker(&status), None);
+    }
+
+    #[test]
+    fn failed_remote_session_is_replaced_on_retry() {
+        let failed_remote = failed_remote_status();
         assert!(should_reconnect_failed_remote_session(false, &failed_remote));
         assert!(!should_reconnect_failed_remote_session(true, &failed_remote));
 

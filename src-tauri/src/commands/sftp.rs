@@ -48,6 +48,7 @@ pub struct SftpOpenFileResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenSyncEventsResponse {
     pub events: Vec<OpenSyncEvent>,
+    pub connections: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +186,7 @@ impl SessionDialer<SftpTransport> for ProfileSftpDialer {
 struct SlotState<T> {
     transport: T,
     generation: u64,
+    reachable: bool,
     last_dial: Option<Instant>,
     closed: bool,
 }
@@ -215,6 +217,7 @@ impl<T: SessionTransport> ReconnectableSession<T> {
             state: Mutex::new(SlotState {
                 transport: initial,
                 generation: 1,
+                reachable: true,
                 // Allow immediate recovery on the very first unexpected drop.
                 last_dial: None,
                 closed: false,
@@ -228,6 +231,18 @@ impl<T: SessionTransport> ReconnectableSession<T> {
         self.state.lock().await.closed
     }
 
+    async fn is_connected(&self) -> bool {
+        let st = self.state.lock().await;
+        !st.closed && st.reachable && !st.transport.is_closed()
+    }
+
+    async fn mark_unreachable(&self, generation: u64) {
+        let mut st = self.state.lock().await;
+        if st.generation == generation {
+            st.reachable = false;
+        }
+    }
+
     pub(crate) async fn snapshot(&self) -> Result<(T, u64), String> {
         let st = self.state.lock().await;
         if st.closed {
@@ -237,10 +252,16 @@ impl<T: SessionTransport> ReconnectableSession<T> {
     }
 
     pub(crate) async fn ensure_live(&self) -> Result<(T, u64), String> {
-        let (transport, gen) = self.snapshot().await?;
-        if !transport.is_closed() {
-            return Ok((transport, gen));
-        }
+        let gen = {
+            let st = self.state.lock().await;
+            if st.closed {
+                return Err(format!("sftp session disconnected: {}", self.id));
+            }
+            if st.reachable && !st.transport.is_closed() {
+                return Ok((st.transport.clone(), st.generation));
+            }
+            st.generation
+        };
         let (fresh, new_gen, _) = self
             .reconnect(Some(gen), Some(HostKeyPolicy::Strict), false, false)
             .await?;
@@ -257,15 +278,17 @@ impl<T: SessionTransport> ReconnectableSession<T> {
         let _reconnect_guard = self.reconnect_mu.lock().await;
 
         let (old_transport, last_dial) = {
-            let st = self.state.lock().await;
+            let mut st = self.state.lock().await;
             if st.closed {
                 return Err(format!("sftp session disconnected: {}", self.id));
             }
             if let Some(fg) = failed_generation {
-                if st.generation > fg && !st.transport.is_closed() {
+                if st.generation > fg && st.reachable && !st.transport.is_closed() {
                     return Ok((st.transport.clone(), st.generation, String::new()));
                 }
             }
+            // The logical session ID survives transport loss and redial.
+            st.reachable = false;
             (st.transport.clone(), st.last_dial)
         };
 
@@ -274,10 +297,11 @@ impl<T: SessionTransport> ReconnectableSession<T> {
             && old_transport.probe_alive(KEEPALIVE_PROBE_TIMEOUT).await
         {
             if failed_generation.is_none() {
-                let st = self.state.lock().await;
+                let mut st = self.state.lock().await;
                 if st.closed {
                     return Err(format!("sftp session disconnected: {}", self.id));
                 }
+                st.reachable = true;
                 return Ok((st.transport.clone(), st.generation, String::new()));
             }
             if let Some((reopened, home)) = old_transport.try_reopen_sftp_channel().await {
@@ -289,6 +313,7 @@ impl<T: SessionTransport> ReconnectableSession<T> {
                         return Err(format!("sftp session disconnected: {}", self.id));
                     }
                     st.transport = reopened.clone();
+                    st.reachable = true;
                     st.generation = st.generation.saturating_add(1);
                     st.generation
                 };
@@ -348,6 +373,7 @@ impl<T: SessionTransport> ReconnectableSession<T> {
                 return Err(format!("sftp session disconnected: {}", self.id));
             }
             st.transport = new_transport.clone();
+            st.reachable = true;
             st.generation = st.generation.saturating_add(1);
             st.generation
         };
@@ -385,8 +411,8 @@ impl<T: SessionTransport> ReconnectableSession<T> {
                     break;
                 };
 
-                let alive =
-                    !transport.is_closed() && transport.probe_alive(KEEPALIVE_PROBE_TIMEOUT).await;
+                let alive = session.is_connected().await
+                    && transport.probe_alive(KEEPALIVE_PROBE_TIMEOUT).await;
                 if alive {
                     interval = KEEPALIVE_BASE_INTERVAL;
                     offline_logged = false;
@@ -556,7 +582,7 @@ impl SftpManager {
                     });
                 }
 
-                let (fresh_transport, _, _) = session
+                let (fresh_transport, fresh_generation, _) = session
                     .reconnect(Some(gen), Some(HostKeyPolicy::Strict), false, false)
                     .await
                     .map_err(|re_err| SftpOpError {
@@ -564,7 +590,11 @@ impl SftpManager {
                         message: format!("{err} (auto-reconnect failed: {re_err})"),
                     })?;
 
-                op(fresh_transport).await.map_err(|err2| SftpOpError {
+                let result = op(fresh_transport).await;
+                if result.as_ref().is_err_and(is_transport_err) {
+                    session.mark_unreachable(fresh_generation).await;
+                }
+                result.map_err(|err2| SftpOpError {
                     transport_lost: is_transport_err(&err2),
                     message: err2.to_string(),
                 })
@@ -1084,7 +1114,13 @@ pub async fn sftp_open_sync_events(
     after: Option<u64>,
 ) -> Result<OpenSyncEventsResponse, String> {
     let events = state.sftp_sync.events_after(after.unwrap_or(0)).await;
-    Ok(OpenSyncEventsResponse { events })
+    // Piggyback on the file manager's poll without sending extra SSH probes.
+    let sessions = state.sftp.sessions.lock().await.clone();
+    let mut connections = HashMap::with_capacity(sessions.len());
+    for (id, session) in sessions {
+        connections.insert(id, session.is_connected().await);
+    }
+    Ok(OpenSyncEventsResponse { events, connections })
 }
 
 #[tauri::command]
@@ -1915,6 +1951,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_indicator_tracks_failed_redial_and_ignores_stale_errors() {
+        let initial = FakeTransport::new(1, false, false);
+        let dialer = Arc::new(FakeDialer::succeeding(Duration::ZERO));
+        *dialer.next_transport.lock().await = Some(Err("server unavailable".into()));
+        let session = ReconnectableSession::new(
+            "s-indicator".into(),
+            Duration::ZERO,
+            Arc::new(LauncherLogStore::default()),
+            dialer,
+            initial,
+        );
+        assert!(session.is_connected().await);
+        let (_, old_generation) = session.snapshot().await.unwrap();
+        assert!(session
+            .reconnect(Some(old_generation), Some(HostKeyPolicy::Strict), false, false)
+            .await
+            .is_err());
+        assert!(!session.is_connected().await);
+        assert!(!session.is_slot_closed().await);
+
+        let (fresh, generation) = session.ensure_live().await.unwrap();
+        assert!(generation > old_generation);
+        session.mark_unreachable(old_generation).await;
+        assert!(session.is_connected().await);
+        fresh.closed.store(true, Ordering::SeqCst);
+        assert!(!session.is_connected().await);
+    }
+
+    #[tokio::test]
     async fn proactively_reconnects_when_transport_already_closed() {
         let initial = FakeTransport::new(1, true, false);
         let dialer = Arc::new(FakeDialer::succeeding(Duration::ZERO));
@@ -1968,6 +2033,7 @@ mod tests {
         .unwrap_err();
 
         assert!(!err.transport_lost);
+        assert!(session.is_connected().await);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(dialer.dial_count.load(Ordering::SeqCst), 0);
     }

@@ -287,6 +287,25 @@ function handleAppShortcut(event: KeyboardEvent) {
   }
   if (embedded) {
     const inTerminal = target instanceof HTMLElement && Boolean(target.closest('.xterm'))
+    if (event.key === 'F5' && !event.altKey) {
+      event.preventDefault()
+      event.stopPropagation()
+      window.parent.postMessage({ type: 'chemssh-shell:reload-active-tab' }, window.location.origin)
+      return
+    }
+    if (mod && !event.altKey && event.key.toLowerCase() === 'r') {
+      if (event.shiftKey) {
+        event.preventDefault()
+        event.stopPropagation()
+        window.parent.postMessage({ type: 'chemssh-shell:reload-active-tab' }, window.location.origin)
+        return
+      }
+      if (!inTerminal) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+    }
     if (event.altKey && !mod && !event.shiftKey && /^Digit[1-9]$/.test(event.code)) {
       event.preventDefault()
       event.stopPropagation()

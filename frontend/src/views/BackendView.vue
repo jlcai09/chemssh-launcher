@@ -26,6 +26,17 @@
               <span>{{ t('backend.version') }}</span>
               <div class="backend-version-value">
                 <code :title="appVersion">{{ appVersion || '-' }}</code>
+                <el-button
+                  v-if="tauriMode"
+                  link
+                  type="primary"
+                  size="small"
+                  :icon="Link"
+                  :title="t('backend.openRelease')"
+                  @click="openLatestRelease"
+                >
+                  {{ t('backend.manualDownload') }}
+                </el-button>
                 <el-tag
                   v-if="tauriMode && updateCheck"
                   size="small"
@@ -142,7 +153,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, Delete, Download, FolderOpened, Refresh, Upload } from '@element-plus/icons-vue'
+import { CopyDocument, Delete, Download, FolderOpened, Link, Refresh, Upload } from '@element-plus/icons-vue'
 import { api, postJSON } from '../api'
 import { isTauriRuntime } from '../tauriBridge'
 import { createAutoScroll } from '../autoScroll'
@@ -339,9 +350,18 @@ async function checkForUpdates() {
   }
 }
 
+async function openLatestRelease() {
+  try {
+    await postJSON('/api/updater/open-release', {})
+  } catch (error) {
+    setNotice(t('backend.openReleaseFailed', { error: (error as Error).message || String(error) }), 'error')
+  }
+}
+
 function openUpdateDialog() {
   if (!updateCheck.value || !window.parent || window.parent === window) return
-  window.parent.postMessage({ type: 'chemssh-launcher:open-update', info: updateCheck.value }, window.location.origin)
+  // postMessage cannot clone the Vue proxy. The manifest contains only scalar fields.
+  window.parent.postMessage({ type: 'chemssh-launcher:open-update', info: { ...updateCheck.value } }, window.location.origin)
 }
 
 async function openConfigDir() {

@@ -750,12 +750,18 @@ export function resolveTauriCommand(
   if (pathname === '/api/updater/check' && verb === 'GET') {
     return { command: 'check_launcher_update' }
   }
+  if (pathname === '/api/updater/open-release' && verb === 'POST') {
+    return { command: 'open_launcher_release' }
+  }
   if (pathname === '/api/updater/progress' && verb === 'GET') {
     return { command: 'get_launcher_update_progress' }
   }
   if (pathname === '/api/updater/install' && verb === 'POST') {
+    return { command: 'install_launcher_update', args: { sha256: body.sha256 } }
+  }
+  if (pathname === '/api/updater/download' && verb === 'POST') {
     return {
-      command: 'install_launcher_update',
+      command: 'download_launcher_update',
       args: {
         downloadUrl: body.download_url ?? '',
         sha256: body.sha256 ?? '',
@@ -820,6 +826,9 @@ export function resolveTauriCommand(
   }
   if (pathname === '/api/session/activate' && verb === 'POST') {
     return { command: 'activate_session', args: { profileId: body.profile_id ?? body.id ?? '' } }
+  }
+  if (pathname === '/api/session/check-reload' && verb === 'POST') {
+    return { command: 'check_session_reload', args: { profileId: body.profile_id, offline: body.offline } }
   }
   if (pathname === '/api/session/status' && verb === 'GET') {
     return {
@@ -1254,7 +1263,10 @@ export async function invokeApi<T>(path: string, options: RequestInit = {}): Pro
     const resolvedPath = await invoke<string>('sftp_realpath', {
       profileId,
       path: requestedPath,
-    }).catch(() => requestedPath)
+    }).catch(error => {
+      if (parseTauriInvokeError(error).transportLost) throw error
+      return requestedPath
+    })
     const entries = await invoke<any[]>('sftp_list', {
       profileId,
       path: resolvedPath,
@@ -1456,6 +1468,10 @@ export function pollTauriTransferProgress(): Promise<TauriTransferProgressItem[]
 
 export function getTauriTransferProgress(id: string): Promise<TauriTransferProgressItem | null> {
   return invoke<TauriTransferProgressItem | null>('get_transfer_progress', { id })
+}
+
+export function activeWorkSummary(): Promise<ActiveWorkSummary> {
+  return invoke('has_active_work')
 }
 
 export async function listenCloseRequested(

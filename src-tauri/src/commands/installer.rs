@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use core_config::{proxy_env_pairs, EnvPair, Profile, ProfileStore};
 use core_installer::{
-    archive_urls, build_install_script, build_probe_script, manifest_urls, plan, proxy_exports,
-    shell_quote, Action, InstallDir, InstallerOptions, Manifest, RemoteProbe, ScriptParams,
-    EXIT_DOWNLOAD_FAILED,
+    archive_urls, build_install_script, build_probe_script, manifest_urls, plan_probe,
+    proxy_exports, shell_quote, Action, InstallDir, InstallerOptions, Manifest, RemoteProbe,
+    ScriptParams, EXIT_DOWNLOAD_FAILED,
 };
 use core_ssh::{HostKeyPolicy, KnownHostsVerifier, ReverseProxyChannel, SshConnection};
 use russh_sftp::protocol::OpenFlags;
@@ -400,13 +400,12 @@ impl Prepared {
     fn check(&self) -> InstallerCheck {
         InstallerCheck {
             install_dir: self.dir.resolve(&self.probe.home),
-            installed: self.probe.record.is_some(),
+            installed: self.probe.is_installed(),
             installed_version: self
                 .probe
-                .record
-                .as_ref()
-                .map(|r| r.version.clone())
-                .unwrap_or_default(),
+                .effective_version()
+                .unwrap_or_default()
+                .to_string(),
             latest_version: self.manifest.version.clone(),
             action: self.action,
             deps_changed: self.action == Action::UpdateFull,
@@ -447,12 +446,7 @@ async fn prepare(
 
     match result {
         Ok((probe, manifest, manifest_via_proxy_prefix)) => {
-            let action = plan(
-                probe.record.as_ref(),
-                probe.venv_ok,
-                &manifest,
-                force_repair,
-            );
+            let action = plan_probe(&probe, &manifest, force_repair);
             Ok(Prepared {
                 connection,
                 profile,
@@ -666,7 +660,7 @@ async fn run_job_inner(prep: &Prepared, job: &Arc<InstallerJob>) -> Result<(), S
             Action::Repair => "repairing",
             Action::UpdateFast => "updating files of",
             Action::UpdateFull => "updating (with dependencies)",
-            Action::UpToDate => "checking",
+            Action::UpToDate | Action::Ahead => "checking",
         },
         prep.manifest.version,
         prep.dir.resolve(&prep.probe.home)
@@ -766,7 +760,7 @@ pub async fn installer_run(
     )
     .await?;
     let check = prep.check();
-    if prep.action == Action::UpToDate {
+    if matches!(prep.action, Action::UpToDate | Action::Ahead) {
         prep.release().await;
         return Ok(check);
     }

@@ -45,6 +45,11 @@ if [ -x "$CS_DIR/.venv/bin/python" ] \
 else
   echo "VENV_OK=0"
 fi
+APP_VER=""
+if [ -f "$CS_DIR/app/backend/app/__init__.py" ]; then
+  APP_VER=$(sed -n 's/^[[:space:]]*__version__[[:space:]]*=[[:space:]]*["'\'']\([^"'\'']*\)["'\''].*/\1/p' "$CS_DIR/app/backend/app/__init__.py" 2>/dev/null | head -n 1)
+fi
+echo "APP_VERSION=$APP_VER"
 echo "__RECORD__"
 cat "$CS_DIR/install.json" 2>/dev/null
 echo

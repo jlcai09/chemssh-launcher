@@ -28,12 +28,12 @@
           type="button"
           class="shell-update-pill"
           :title="t('updater.title')"
-          @click="updateDialogVisible = true"
+          @click="openUpdateDialog()"
         >
           <span>↑ {{ t('updater.pill', { version: updateInfo.latest_version }) }}</span>
         </button>
         <el-tooltip :content="t('shell.reload')" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
-          <el-button :icon="Refresh" circle :aria-label="t('shell.reload')" @click="reloadActive" />
+          <el-button :icon="Refresh" circle :loading="activeTab?.checkingReload" :aria-label="t('shell.reload')" @click="reloadActive" />
         </el-tooltip>
         <el-tooltip :content="t('app.commandPalette') + ' (Ctrl+Shift+P)'" placement="bottom" popper-class="chemssh-passive-tooltip" :enterable="false" :show-after="500">
           <el-button :icon="Search" circle :aria-label="t('app.commandPalette')" @click="openShellPalette" />
@@ -56,7 +56,7 @@
             <el-button :icon="Operation" @click="navigateTab(tab.id, '/launcher-logs')">{{ t('app.backend') }}</el-button>
           </div>
         </div>
-        <iframe v-else :ref="el => setTabFrame(tab.id, el)" :allow="iframeAllowForURL(tab.url)" :src="tab.url" :title="tabLabel(tab)" @load="syncLoadedURL(tab.id)" />
+        <iframe v-else :key="tab.reloadKey" :ref="el => setTabFrame(tab.id, el)" :allow="iframeAllowForURL(tab.url)" :src="tab.url" :title="tabLabel(tab)" @load="syncLoadedURL(tab.id)" />
       </section>
     </main>
 
@@ -76,10 +76,10 @@
             {{ updateInfo.source === 'official' ? t('updater.sourceOfficial') : t('updater.sourceMirror', { source: updateInfo.source }) }}
           </span>
         </div>
-        <p class="shell-update-notes">{{ updateInfo.notes || t('updater.noNotes') }}</p>
-        <div v-if="updateBusy || updateProgress.phase === 'error'" class="shell-update-progress">
+        <p v-if="!updateReady" class="shell-update-notes">{{ updateInfo.notes || t('updater.noNotes') }}</p>
+        <div v-if="updateBusy || updateReady || updateError" class="shell-update-progress">
           <el-progress
-            v-if="updateBusy"
+            v-if="updateBusy || updateReady"
             :percentage="updateProgress.percent"
             :indeterminate="updateProgress.phase === 'verifying' || updateProgress.phase === 'installing' || (updateProgress.phase === 'downloading' && !updateProgress.total_bytes)"
             :stroke-width="8"
@@ -87,20 +87,30 @@
           <p class="shell-update-status" :class="{ 'is-error': Boolean(updateError) }">
             {{ updateStatusText }}
           </p>
+          <template v-if="updateReady">
+            <strong>{{ t('updater.openTabs', { count: tabs.length }) }}</strong>
+            <p class="shell-update-notes">{{ tabs.map(tabLabel).join(' · ') }}</p>
+            <p v-if="activeWorkText" class="shell-update-status">{{ activeWorkText }}</p>
+            <p class="shell-update-notes">{{ t('updater.restartWarning') }}</p>
+          </template>
         </div>
         <p v-else-if="!updateInfo.can_self_update" class="shell-update-status">
           {{ t('updater.unsupported') }}
         </p>
       </div>
       <template #footer>
-        <el-button :disabled="updateBusy" @click="updateDialogVisible = false">{{ t('updater.cancel') }}</el-button>
+        <el-button :disabled="updateBusy" @click="updateDialogVisible = false">{{ t(updateReady ? 'updater.later' : 'updater.cancel') }}</el-button>
+        <el-button v-if="updateReady" type="primary" :disabled="updateBusy" @click="installLauncherUpdate">
+          {{ t('updater.restart') }}
+        </el-button>
         <el-button
+          v-else
           type="primary"
           :loading="updateBusy"
           :disabled="!updateInfo?.can_self_update || updateBusy"
           @click="startLauncherUpdate"
         >
-          {{ t('updater.downloadAndUpdate') }}
+          {{ t(updateError ? 'updater.retry' : 'updater.downloadAndUpdate') }}
         </el-button>
       </template>
     </el-dialog>
@@ -154,12 +164,16 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { ElMessage } from 'element-plus'
 import { Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { api, formatBytes, postJSON } from '../api'
 import { iframeAllowForURL } from '../shellPermissions'
-import { chemsshProfileIDOf, findSessionTab, sessionTargetOf } from '../shellSessionTabs'
-import { isTauriRuntime } from '../tauriBridge'
+import {
+  chemsshProfileIDOf, planSessionTabUpdate, recoveredSessionURL, sessionReloadWarning,
+  sessionTargetOf, type SessionReloadCheck, type ShellSessionStatus
+} from '../shellSessionTabs'
+import { activeWorkSummary, isTauriRuntime } from '../tauriBridge'
 import { t } from '../i18n'
 import { cycleThemePreference } from '../theme'
 
@@ -167,6 +181,9 @@ type PageTitleKey = 'app.launcher' | 'app.terminal' | 'app.sftp' | 'app.backend'
 
 interface BrowserTab {
   id: string
+  reloadKey: number
+  checkingReload?: boolean
+  recoveredBlankURL?: string
   // Server name that keeps labelling a ChemSSH tab after its page changes.
   sessionName?: string
   title: string
@@ -197,13 +214,8 @@ const lastSessionURL = ref('')
 const lastSessionOpenSeq = ref(0)
 const dismissedSessionURL = ref('')
 const dismissedSessionOpenSeq = ref(0)
-// Highest open_seq the shell has ever observed. open_seq is a process-wide
-// monotonic counter that only advances on an explicit Start (including a
-// restart-while-running); switching the launcher's active profile merely
-// re-promotes an already-running session and does not change its open_seq.
-// Gating auto-open on "open_seq advanced past the high-water mark" therefore
-// opens a tab only for a genuine Start, never because the user selected
-// another running profile.
+// Starts and automatic reconnects both advance open_seq. Selecting another
+// running profile keeps its existing sequence and must not reopen a tab.
 let maxSeenOpenSeq = 0
 let suppressAutoOpenUntil = 0
 let sessionStatusPrimed = false
@@ -213,7 +225,6 @@ let pollInFlight = false
 let disposed = false
 
 const tabFrames = new Map<string, HTMLIFrameElement>()
-const reloadTimers = new Map<string, number>()
 // A page is only addressable once it announces it is ready: booting takes an
 // async settings fetch, so the iframe load event fires before it can answer.
 const readyTabs = new Set<string>()
@@ -235,11 +246,6 @@ function forgetTab(id: string) {
   readyTabs.delete(id)
   pendingSftpProfiles.delete(id)
   pendingTerminalProfiles.delete(id)
-  const reloadTimer = reloadTimers.get(id)
-  if (reloadTimer !== undefined) {
-    window.clearTimeout(reloadTimer)
-    reloadTimers.delete(id)
-  }
 }
 
 function postToTab(id: string, message: Record<string, unknown>) {
@@ -372,6 +378,7 @@ function createTab(title: string, url: string, pinned = false, focus = true) {
   const finalURL = absoluteURL(url)
   const tab: BrowserTab = {
     id: `tab-${nextID++}`,
+    reloadKey: 0,
     title: '',
     titleKey: '',
     url: finalURL,
@@ -413,25 +420,69 @@ function navigateTab(id: string, url: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
   tab.url = absoluteURL(url)
+  tab.recoveredBlankURL = undefined
   readyTabs.delete(id)
   applyTabTitle(tab)
 }
 
-function reloadActive() {
+async function reloadWarning(profileID: string) {
+  const offline = navigator.onLine === false
+  const check = await postJSON<SessionReloadCheck>('/api/session/check-reload', {
+    profile_id: profileID,
+    offline
+  }).catch(() => 'unreachable' as const)
+  return sessionReloadWarning(check, offline || navigator.onLine === false)
+}
+
+async function reloadActive() {
   const tab = activeTab.value
-  if (!tab) return
+  if (!tab || tab.checkingReload) return
   const url = tab.url
+  const profileID = chemsshProfileIDOf(url, window.location.origin)
+  if (profileID) {
+    tab.checkingReload = true
+    try {
+      const warning = await reloadWarning(profileID)
+      // A reconnect may have navigated this tab while the SSH ping was pending.
+      if (disposed || activeTab.value !== tab || tab.url !== url) return
+      if (warning) {
+        ElMessage.warning(t(warning))
+        return
+      }
+    } finally {
+      tab.checkingReload = false
+    }
+  }
   readyTabs.delete(tab.id)
   pendingSftpProfiles.delete(tab.id)
   pendingTerminalProfiles.delete(tab.id)
-  tab.url = 'about:blank'
-  const previous = reloadTimers.get(tab.id)
-  if (previous !== undefined) window.clearTimeout(previous)
-  reloadTimers.set(tab.id, window.setTimeout(() => {
-    reloadTimers.delete(tab.id)
-    if (disposed) return
-    tab.url = url
-  }, 0))
+  tab.recoveredBlankURL = undefined
+  tab.reloadKey++
+}
+
+// The proxy document owns the DOM. Reply to that exact document so it can
+// recheck its root after the SSH probe, even if the iframe has navigated.
+async function allowBlankPageRecovery(event: MessageEvent) {
+  const tab = tabs.find(item => tabFrames.get(item.id)?.contentWindow === event.source)
+  const port = event.ports[0]
+  if (!tab || !port || tab.checkingReload || tab.recoveredBlankURL === tab.url) return
+  const url = tab.url
+  const profileID = chemsshProfileIDOf(url, window.location.origin)
+  if (!profileID || event.origin !== new URL(url).origin || event.data.url !== url) return
+  const key = tab.reloadKey
+  try {
+    if (await reloadWarning(profileID)) return
+    const status = await api<ShellSessionStatus>('/api/session/status?profile_id=' + encodeURIComponent(profileID))
+    if (disposed || tab.url !== url || tab.reloadKey !== key || tab.checkingReload ||
+        tab.recoveredBlankURL === url || tabFrames.get(tab.id)?.contentWindow !== event.source) return
+    if (status?.phase !== 'ready' || !status.running || !status.forwarding || status.url !== url) return
+    tab.recoveredBlankURL = url
+    port.postMessage(true)
+  } catch {
+    // A new session will be picked up by the regular status poll.
+  } finally {
+    port.close()
+  }
 }
 
 function startTabDrag(id: string, event: DragEvent) {
@@ -521,14 +572,29 @@ function waitURLFor(status: { profile_id?: string; name?: string; open_seq?: num
   return wait.href
 }
 
-function openSessionTab(name: string, target: string, tabURL: string, profileID = '') {
-  const finalTarget = absoluteURL(target)
-  const existing = findSessionTab(tabs, finalTarget, profileID, window.location.origin)
-  if (existing) {
-    if (sessionTargetOf(existing.url, window.location.origin) !== finalTarget) {
-      navigateTab(existing.id, tabURL)
+function openSessionTab(
+  name: string,
+  target: string,
+  tabURL: string,
+  profileID = '',
+  autoReconnected = false
+) {
+  const plan = planSessionTabUpdate(
+    tabs,
+    activeID.value,
+    target,
+    profileID,
+    window.location.origin,
+    autoReconnected
+  )
+  if (plan.type === 'ignore') return
+  if (plan.type === 'reuse') {
+    if (plan.navigate) {
+      navigateTab(plan.id, tabURL)
     }
-    activate(existing.id)
+    if (plan.activate) {
+      activate(plan.id)
+    }
     return
   }
   const id = createTab(name, tabURL)
@@ -541,7 +607,7 @@ function openSessionTab(name: string, target: string, tabURL: string, profileID 
 
 function finishWaitingTab(source: Window | null, target: string, name: string) {
   const tab = tabs.find(item => tabFrames.get(item.id)?.contentWindow === source)
-  if (!tab || !target) return
+  if (!tab || !target || new URL(tab.url).pathname !== '/chemssh-wait') return
   tab.sessionName = name || tab.sessionName
   navigateTab(tab.id, target)
 }
@@ -611,13 +677,34 @@ async function closeDownloadsPanel() {
   if (typeof window.chemsshCloseDownloads === 'function') await window.chemsshCloseDownloads()
 }
 
+async function reconcileSessionTabs(active: ShellSessionStatus) {
+  const origin = window.location.origin
+  const needsOthers = tabs.some(tab => {
+    const id = chemsshProfileIDOf(tab.url, origin)
+    return id && id !== active.profile_id
+  })
+  const others = needsOthers
+    ? await api<{ statuses: Record<string, ShellSessionStatus> }>('/api/session/statuses')
+    : undefined
+  if (disposed) return
+  for (const tab of tabs) {
+    const id = chemsshProfileIDOf(tab.url, origin)
+    if (!id) continue
+    const status = others ? others.statuses[id] : active
+    const target = recoveredSessionURL(tab.url, status, origin)
+    if (target) navigateTab(tab.id, target)
+  }
+}
+
 async function pollSession() {
   // The 1.5s tick is faster than a stalled /api/session/status can be; two
   // overlapping polls would race on maxSeenOpenSeq and could open a tab twice.
   if (pollInFlight || disposed) return
   pollInFlight = true
   try {
-    const status = await api<any>('/api/session/status')
+    const status = await api<ShellSessionStatus>('/api/session/status')
+    if (disposed) return
+    await reconcileSessionTabs(status).catch(() => {})
     if (disposed) return
     const starting = status.phase === 'starting'
     const url = (status.forwarding || starting) && status.url ? status.url : ''
@@ -631,12 +718,12 @@ async function pollSession() {
       if (openSeq > maxSeenOpenSeq) maxSeenOpenSeq = openSeq
       return
     }
-    // Only a genuine Start advances open_seq past the high-water mark.
+    // Automatic reconnects are handled per tab above, once forwarding is ready.
     // Re-promoting an already-running session (selecting another profile in the
     // launcher, or another session being promoted after a stop) keeps its
     // open_seq, so this never re-opens a tab just because the user switched
     // which running profile they are viewing or stopped one.
-    const shouldOpen = openSeq > maxSeenOpenSeq
+    const shouldOpen = !status.auto_reconnected && openSeq > maxSeenOpenSeq
     const autoOpenSuppressed = Date.now() < suppressAutoOpenUntil
     // Suppression (set after a stop action) blocks re-opening of an already-
     // seen session, but must NEVER block a genuine Start, whose open_seq has
@@ -648,7 +735,13 @@ async function pollSession() {
       lastSessionURL.value = url
       lastSessionOpenSeq.value = openSeq
       const tabURL = status.phase === 'ready' ? url : waitURLFor(status, url)
-      openSessionTab(status.name || 'ChemSSH', url, tabURL, String(status.profile_id || ''))
+      openSessionTab(
+        status.name || 'ChemSSH',
+        url,
+        tabURL,
+        String(status.profile_id || ''),
+        Boolean(status.auto_reconnected)
+      )
     }
     if (openSeq > maxSeenOpenSeq) maxSeenOpenSeq = openSeq
     if (!url) {
@@ -689,6 +782,7 @@ const updateInfo = ref<LauncherUpdateInfo | null>(null)
 const updateDialogVisible = ref(false)
 const updateBusy = ref(false)
 const updateError = ref('')
+const activeWorkText = ref('')
 const updateProgress = reactive<LauncherUpdateProgress>({
   phase: 'idle',
   downloaded_bytes: 0,
@@ -700,6 +794,7 @@ const updateProgress = reactive<LauncherUpdateProgress>({
 })
 let updateStartupTimer: number | null = null
 let updateProgressTimer: number | null = null
+const updateReady = computed(() => updateProgress.phase === 'ready')
 
 const updateStatusText = computed(() => {
   if (updateError.value) return t('updater.failed', { error: updateError.value })
@@ -715,7 +810,9 @@ const updateStatusText = computed(() => {
     }
     return base
   }
+  if (updateProgress.phase === 'checking-cache') return t('updater.checkingCache')
   if (updateProgress.phase === 'verifying') return t('updater.verifying')
+  if (updateReady.value) return t(updateProgress.source === 'cache' ? 'updater.cachedReady' : 'updater.ready')
   if (updateProgress.phase === 'installing') return t('updater.installing')
   return ''
 })
@@ -727,9 +824,10 @@ function stopUpdateProgressPoll() {
   }
 }
 
-async function pollUpdateProgress() {
+async function pollUpdateProgress(timer: number) {
   try {
     const snap = await api<LauncherUpdateProgress>('/api/updater/progress')
+    if (timer !== updateProgressTimer || !['downloading', 'verifying'].includes(snap.phase)) return
     Object.assign(updateProgress, snap)
   } catch {
     // ignore transient poll errors
@@ -742,11 +840,48 @@ async function checkUpdateSilently() {
     const settings = await api<{ auto_check_updates?: boolean }>('/api/ui-settings')
     if (settings.auto_check_updates === false || disposed) return
     const result = await api<LauncherUpdateInfo>('/api/updater/check')
-    if (!disposed && result?.update_available) {
+    if (!disposed && !updateDialogVisible.value && !updateReady.value && result?.update_available) {
       updateInfo.value = result
     }
   } catch {
     // Silent startup check should never interrupt the user on offline/firewalled networks.
+  }
+}
+
+async function refreshActiveWork() {
+  activeWorkText.value = ''
+  try {
+    const summary = await activeWorkSummary()
+    const transfers = summary.active_transfers + summary.active_drag_jobs
+    const parts: string[] = []
+    if (summary.active_sessions) parts.push(t('app.closePartSessions', { count: summary.active_sessions }))
+    if (summary.active_terminals) parts.push(t('app.closePartTerminals', { count: summary.active_terminals }))
+    if (transfers) parts.push(t('app.closePartTransfers', { count: transfers }))
+    activeWorkText.value = parts.join(' / ')
+  } catch {
+    activeWorkText.value = t('updater.workUnknown')
+  }
+}
+
+async function openUpdateDialog() {
+  updateDialogVisible.value = true
+  if (updateReady.value && !updateBusy.value) {
+    updateBusy.value = true
+    await refreshActiveWork()
+    updateBusy.value = false
+  }
+}
+
+async function installLauncherUpdate() {
+  if (!updateReady.value || updateBusy.value || !updateInfo.value) return
+  updateBusy.value = true
+  updateProgress.phase = 'installing'
+  try {
+    await postJSON('/api/updater/install', { sha256: updateInfo.value.sha256 })
+  } catch (error) {
+    updateError.value = (error as Error).message || String(error)
+    updateProgress.phase = 'error'
+    updateBusy.value = false
   }
 }
 
@@ -755,7 +890,7 @@ async function startLauncherUpdate() {
   updateBusy.value = true
   updateError.value = ''
   Object.assign(updateProgress, {
-    phase: 'downloading',
+    phase: 'checking-cache',
     downloaded_bytes: 0,
     total_bytes: updateInfo.value.size || 0,
     percent: 0,
@@ -764,36 +899,49 @@ async function startLauncherUpdate() {
     error: '',
   })
   stopUpdateProgressPoll()
-  updateProgressTimer = window.setInterval(() => {
-    void pollUpdateProgress()
+  const timer = window.setInterval(() => {
+    void pollUpdateProgress(timer)
   }, 300)
+  updateProgressTimer = timer
   try {
-    await postJSON('/api/updater/install', {
+    const result = await postJSON<{ cached: boolean }>('/api/updater/download', {
       download_url: updateInfo.value.download_url,
       sha256: updateInfo.value.sha256,
       total_size: updateInfo.value.size || null,
     })
-    await pollUpdateProgress()
+    stopUpdateProgressPoll()
+    await refreshActiveWork()
+    updateProgress.source = result?.cached ? 'cache' : updateInfo.value.source
+    updateProgress.percent = 100
+    updateProgress.phase = 'ready'
   } catch (error) {
     updateError.value = (error as Error).message || String(error)
     updateProgress.phase = 'error'
+  } finally {
     updateBusy.value = false
     stopUpdateProgressPoll()
   }
 }
 
 function handleWindowMessage(event: MessageEvent) {
+  if (event.data?.type === 'chemssh-launcher:blank-page') {
+    void allowBlankPageRecovery(event)
+    return
+  }
   if (event.origin !== window.location.origin) return
   const data = event.data || {}
   if (data.type === 'chemssh-sftp:ready' || data.type === 'chemssh-terminal:ready') {
     markTabReady(event.source as Window | null)
   }
-  if (data.type === 'chemssh-launcher:update-found' && data.info) {
-    updateInfo.value = data.info as LauncherUpdateInfo
-  }
-  if (data.type === 'chemssh-launcher:open-update' && data.info) {
-    updateInfo.value = data.info as LauncherUpdateInfo
-    updateDialogVisible.value = true
+  if ((data.type === 'chemssh-launcher:update-found' || data.type === 'chemssh-launcher:open-update') && data.info) {
+    if (!updateDialogVisible.value && !updateBusy.value) {
+      if (updateInfo.value?.sha256 !== data.info.sha256) {
+        updateProgress.phase = 'idle'
+        updateError.value = ''
+      }
+      updateInfo.value = data.info as LauncherUpdateInfo
+    }
+    if (data.type === 'chemssh-launcher:open-update') void openUpdateDialog()
   }
   if (data.type === 'chemssh-launcher:new-tab' && data.url) {
     const finalURL = absoluteURL(data.url)
@@ -817,6 +965,7 @@ function handleWindowMessage(event: MessageEvent) {
   if (data.type === 'chemssh-shell:cycle-tab') cycleShellTab(Number(data.delta) < 0 ? -1 : 1)
   if (data.type === 'chemssh-shell:select-tab-index') selectShellTabIndex(Number(data.index))
   if (data.type === 'chemssh-shell:close-active-tab') closeActiveShellTab()
+  if (data.type === 'chemssh-shell:reload-active-tab') reloadActive()
 }
 
 interface ShellPaletteCommand {
@@ -951,6 +1100,20 @@ function handleShellShortcut(event: KeyboardEvent) {
     }
     return
   }
+  if (event.key === 'F5' && !event.altKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    reloadActive()
+    return
+  }
+  if (mod && !event.altKey && event.key.toLowerCase() === 'r') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.shiftKey) {
+      reloadActive()
+    }
+    return
+  }
   if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p') {
     event.preventDefault()
     event.stopPropagation()
@@ -1025,6 +1188,8 @@ watch(() => tabs.map(t => t.url).join('|') + '::' + tabOrder.value.join(','), ()
   persistWorkspaceTabs()
 })
 
+let unlistenReloadShortcut: UnlistenFn | null = null
+
 onMounted(() => {
   createTab('', '/', true, true)
   restoreWorkspaceTabs()
@@ -1033,6 +1198,15 @@ onMounted(() => {
   window.addEventListener('message', handleWindowMessage)
   window.addEventListener('keydown', handleShellShortcut, true)
   if (isTauriRuntime()) {
+    void listen('chemssh-shell:reload-active-tab', () => {
+      reloadActive()
+    }).then(unlisten => {
+      if (disposed) {
+        unlisten()
+      } else {
+        unlistenReloadShortcut = unlisten
+      }
+    }).catch(() => {})
     updateStartupTimer = window.setTimeout(() => {
       updateStartupTimer = null
       void checkUpdateSilently()
@@ -1042,6 +1216,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  if (unlistenReloadShortcut) {
+    unlistenReloadShortcut()
+    unlistenReloadShortcut = null
+  }
   if (updateStartupTimer !== null) {
     window.clearTimeout(updateStartupTimer)
     updateStartupTimer = null
@@ -1053,7 +1231,5 @@ onBeforeUnmount(() => {
   }
   window.removeEventListener('message', handleWindowMessage)
   window.removeEventListener('keydown', handleShellShortcut, true)
-  reloadTimers.forEach(timer => window.clearTimeout(timer))
-  reloadTimers.clear()
 })
 </script>

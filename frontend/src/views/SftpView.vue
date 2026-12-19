@@ -47,7 +47,7 @@
             <span
               v-else
               class="xftp-tab-connection"
-              :class="tab.session ? 'is-connected' : 'is-disconnected'"
+              :class="tab.connecting ? 'is-connecting' : tab.session && !tab.disconnected ? 'is-connected' : 'is-disconnected'"
             />
             <span>{{ tabLabel(tab) }}</span>
             <span class="xftp-tab-close" role="button" tabindex="-1" @click.stop="closeTab(paneName, tab.id)">
@@ -364,6 +364,12 @@
             @mousedown.left="beginBlankSelect(paneName, $event)"
           >
             <div v-if="!activeTab(paneName)" class="empty-state compact">{{ t('sftp.noTabs') }}</div>
+            <div v-else-if="activeTab(paneName)?.disconnected" class="empty-state compact sftp-disconnected" role="status" @mousedown.stop>
+              <span>{{ t('sftp.serverUnreachable') }}</span>
+              <el-button size="small" :icon="Refresh" :loading="activeTab(paneName)?.loading" @click.stop="loadTab(paneName)">
+                {{ t('sftp.retry') }}
+              </el-button>
+            </div>
             <template v-else>
               <div
                 v-if="parentDirectoryEntry(paneName)"
@@ -802,6 +808,7 @@ interface FileTab {
   // /api/sftp/connect is still in flight. A list request now would carry an
   // empty session, so directory changes are parked in pendingPath instead.
   connecting?: boolean
+  disconnected?: boolean
   pendingPath?: string
 }
 
@@ -1696,7 +1703,9 @@ function pendingRemoteTab(profile: Profile, path: string): FileTab {
 }
 
 function tabTitle(tab: FileTab) {
-  return tab.kind === 'remote' ? `${tab.profileName || t('sftp.remote')} ${tab.path}` : tab.path
+  if (tab.kind === 'local') return tab.path
+  const title = [tab.profileName || t('sftp.remote'), tab.path].join(' ')
+  return tab.disconnected ? title + ' — ' + t('sftp.serverUnreachable') : title
 }
 
 function tabLabel(tab: FileTab) {
@@ -2597,6 +2606,7 @@ async function connectRemoteTab(tabID: string, profile: Profile, options: { sile
       return
     }
     located.tab.session = session.id
+    located.tab.disconnected = false
     located.tab.connecting = false
     if (located.tab.pendingPath) {
       located.tab.path = located.tab.pendingPath
@@ -2608,6 +2618,7 @@ async function connectRemoteTab(tabID: string, profile: Profile, options: { sile
     const located = locateTab(tabID)
     if (located) {
       located.tab.connecting = false
+      located.tab.disconnected = true
       located.tab.pendingPath = ''
       located.tab.loading = false
       if (!options.silent) {
@@ -2881,10 +2892,15 @@ function isAbsoluteTabPath(path: string, kind: TabKind) {
 // Resolve '.' and other relative inputs before listing so the path bar and every
 // entry path stay absolute from the first load onward.
 async function resolveTabPath(tab: FileTab, path: string) {
+  // The Tauri list adapter already resolves relative paths.
+  if (isTauriRuntime()) return path
   if (tab.kind !== 'remote' || isAbsoluteTabPath(path, tab.kind) || !path.trim() || !tab.session) return path
   const resolved = await api<{ path: string }>(
     `/api/sftp/realpath?session=${encodeURIComponent(tab.session)}&path=${encodeURIComponent(path)}`
-  ).catch(() => null)
+  ).catch(error => {
+    if (error instanceof APIError && error.transportLost) throw error
+    return null
+  })
   return resolved?.path?.trim() || path
 }
 
@@ -2913,7 +2929,7 @@ async function loadTab(
   }
   const sequence = (tabLoadSequence.get(tab) ?? 0) + 1
   tabLoadSequence.set(tab, sequence)
-  const isLatest = () => tabLoadSequence.get(tab) === sequence
+  const isLatest = () => !viewDisposed && tabLoadSequence.get(tab) === sequence && locateTab(tab.id)?.tab === tab
   const previousPath = tab.loadedPath || tab.path
   tab.loading = true
   tab.selected = []
@@ -2939,6 +2955,7 @@ async function loadTab(
       : await api<{ path: string; entries: FileEntry[] }>(`/api/sftp/list?session=${encodeURIComponent(tab.session || '')}&path=${encodeURIComponent(tab.path)}`)
     if (!isLatest()) return
     const nextPath = data.path || tab.path
+    tab.disconnected = false
     tab.path = nextPath
     tab.loadedPath = nextPath
     tab.entries = rawFileEntries(data.entries)
@@ -2950,10 +2967,10 @@ async function loadTab(
     void ensureArchiveTools(tab)
   } catch (error) {
     if (!isLatest()) return
-    // 断网后旧 SSH 传输层会失效，服务端已支持重建；这里重连一次再重试，
-    // 避免用户只能关掉标签页重开。
     const transportLost = error instanceof APIError && error.transportLost
-    if (transportLost && tab.kind === 'remote' && tab.session && !options.retried) {
+    if (tab.kind === 'remote') tab.disconnected = transportLost
+    // Tauri already retries a broken transport inside run_with_reconnect.
+    if (transportLost && !isTauriRuntime() && tab.kind === 'remote' && tab.session && !options.retried) {
       try {
         await postJSON('/api/sftp/reconnect', { session: tab.session })
         if (!isLatest()) return
@@ -2963,7 +2980,8 @@ async function loadTab(
         // 重连失败，按原始错误提示
       }
     }
-    if (options.fallbackPath && tab.path !== options.fallbackPath && !options.retried) {
+    if (!isLatest()) return
+    if (!transportLost && options.fallbackPath && tab.path !== options.fallbackPath && !options.retried) {
       tab.path = options.fallbackPath
       await loadTab(paneName, tab, { ...options, retried: true, fallbackPath: undefined })
       return
@@ -3922,7 +3940,10 @@ async function deleteSelected(paneName: PaneName) {
         }
       )
     } else {
-      await ElMessageBox.confirm(t('sftp.deleteConfirmSimple', { count: selected.length }), t('sftp.deleteTitle'), {
+      const confirmation = selected.length === 1
+        ? t('sftp.deleteConfirmSingle', { name: selected[0].name })
+        : t('sftp.deleteConfirmSimple', { count: selected.length })
+      await ElMessageBox.confirm(confirmation, t('sftp.deleteTitle'), {
         type: 'warning',
         confirmButtonText: t('sftp.delete'),
         cancelButtonText: t('sftp.cancel')
@@ -5479,9 +5500,31 @@ async function pollOpenSyncEvents() {
   if (openSyncPolling) return
   openSyncPolling = true
   try {
-    const result = await api<{ events: OpenSyncEvent[] }>(`/api/sftp/open-sync-events?after=${lastOpenSyncSeq}`)
+    const remoteTabs = paneNames.flatMap(pane => panes[pane].tabs)
+      .filter(tab => tab.kind === 'remote' && tab.session)
+      .map(tab => ({ tab, sequence: tabLoadSequence.get(tab), loading: tab.loading }))
+    const result = await api<{ events: OpenSyncEvent[]; connections?: Record<string, boolean> }>(`/api/sftp/open-sync-events?after=${lastOpenSyncSeq}`)
+    if (viewDisposed) return
     const events = Array.isArray(result.events) ? result.events : []
     const refreshKeys = new Set<string>()
+    for (const { tab, sequence, loading } of remoteTabs) {
+      if (!tab.session || !result.connections) continue
+      if (sequence !== tabLoadSequence.get(tab) || loading !== tab.loading) continue
+      const connected = result.connections[tab.session]
+      if (!connected) {
+        // Only a missing session needs a new ID. An offline slot can recover in place.
+        if (connected === undefined) {
+          tab.session = undefined
+          tabLoadSequence.set(tab, (sequence ?? 0) + 1)
+          tab.loading = false
+        }
+        tab.disconnected = true
+        tab.selected = []
+      } else if (tab.disconnected && !tab.loading) {
+        // Keep the warning until the recovered session can read the requested path.
+        collectRemoteRefreshKeys(tab.session, refreshKeys)
+      }
+    }
     for (const event of events) {
       lastOpenSyncSeq = Math.max(lastOpenSyncSeq, event.seq || 0)
       if (event.status === 'done') {
@@ -5491,7 +5534,8 @@ async function pollOpenSyncEvents() {
         log(t('sftp.openSyncFailed', { path: event.remote_path, error: event.error || t('sftp.unknown') }))
       }
     }
-    if (refreshKeys.size > 0) await refreshRemoteTabs(refreshKeys)
+    // A slow directory read must not block status updates for the other tabs.
+    if (refreshKeys.size > 0) void refreshRemoteTabs(refreshKeys)
   } finally {
     openSyncPolling = false
   }
@@ -5748,6 +5792,16 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.xftp-tab-connection.is-connecting {
+  background: var(--el-color-warning);
+}
+
+.empty-state.compact.sftp-disconnected {
+  align-content: center;
+  gap: 10px;
+  color: var(--lumen-red, var(--el-color-danger));
+}
+
 .transfer-panel.has-native-downloads {
   grid-template-rows: auto auto minmax(0, 1fr);
 }

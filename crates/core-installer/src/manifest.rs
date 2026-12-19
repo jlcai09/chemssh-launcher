@@ -84,6 +84,7 @@ pub struct InstallRecord {
 pub struct RemoteProbe {
     pub home: String,
     pub venv_ok: bool,
+    pub app_version: String,
     pub record: Option<InstallRecord>,
 }
 
@@ -109,12 +110,31 @@ impl RemoteProbe {
                 probe.home = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("VENV_OK=") {
                 probe.venv_ok = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("APP_VERSION=") {
+                probe.app_version = v.trim().to_string();
             }
         }
         if !record_text.trim().is_empty() {
             probe.record = serde_json::from_str(record_text.trim()).ok();
         }
         probe
+    }
+
+    /// The installed version on the server: prefers the actual deployed `app` code
+    /// version over `install.json` so manual overlay deployments are detected accurately.
+    pub fn effective_version(&self) -> Option<&str> {
+        let app = self.app_version.trim();
+        if !app.is_empty() {
+            return Some(app);
+        }
+        self.record
+            .as_ref()
+            .map(|r| r.version.trim())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.record.is_some() || !self.app_version.trim().is_empty()
     }
 }
 
@@ -130,6 +150,8 @@ pub enum Action {
     /// Dependencies changed (or unknown): replace files and reinstall dependencies.
     UpdateFull,
     UpToDate,
+    /// Installed server version is newer than the latest published release.
+    Ahead,
 }
 
 impl Action {
@@ -140,6 +162,35 @@ impl Action {
             Action::UpdateFast => "update_fast",
             Action::UpdateFull => "update_full",
             Action::UpToDate => "up_to_date",
+            Action::Ahead => "ahead",
+        }
+    }
+}
+
+/// Decides what to do from a remote probe. `force_repair` always rebuilds the virtualenv.
+pub fn plan_probe(probe: &RemoteProbe, manifest: &Manifest, force_repair: bool) -> Action {
+    let Some(installed_version) = probe.effective_version() else {
+        return Action::Install;
+    };
+    if force_repair || !probe.venv_ok {
+        return Action::Repair;
+    }
+    match compare_versions(&manifest.version, installed_version) {
+        std::cmp::Ordering::Less => Action::Ahead,
+        std::cmp::Ordering::Equal => Action::UpToDate,
+        std::cmp::Ordering::Greater => {
+            let record_fp = probe
+                .record
+                .as_ref()
+                .map(|r| r.deps_fingerprint.as_str())
+                .unwrap_or("");
+            let same_deps = !manifest.deps_fingerprint.is_empty()
+                && manifest.deps_fingerprint.eq_ignore_ascii_case(record_fp);
+            if same_deps {
+                Action::UpdateFast
+            } else {
+                Action::UpdateFull
+            }
         }
     }
 }
@@ -151,22 +202,12 @@ pub fn plan(
     manifest: &Manifest,
     force_repair: bool,
 ) -> Action {
-    let Some(record) = record else {
-        return Action::Install;
+    let probe = RemoteProbe {
+        venv_ok,
+        record: record.cloned(),
+        ..Default::default()
     };
-    if force_repair || !venv_ok {
-        return Action::Repair;
-    }
-    if compare_versions(&manifest.version, &record.version) != std::cmp::Ordering::Greater {
-        return Action::UpToDate;
-    }
-    let same_deps = !manifest.deps_fingerprint.is_empty()
-        && manifest.deps_fingerprint.eq_ignore_ascii_case(&record.deps_fingerprint);
-    if same_deps {
-        Action::UpdateFast
-    } else {
-        Action::UpdateFull
-    }
+    plan_probe(&probe, manifest, force_repair)
 }
 
 /// Numeric dotted comparison; a leading `v` and any `-`/`+` suffix are ignored.
@@ -296,9 +337,30 @@ mod tests {
         assert_eq!(plan(Some(&record("0.3.10", FP_B)), true, &m, false), Action::UpdateFull);
         assert_eq!(plan(Some(&record("0.3.10", "")), true, &m, false), Action::UpdateFull);
         assert_eq!(plan(Some(&record("0.3.11", FP_A)), true, &m, false), Action::UpToDate);
-        assert_eq!(plan(Some(&record("0.3.12", FP_A)), true, &m, false), Action::UpToDate);
+        assert_eq!(plan(Some(&record("0.3.12", FP_A)), true, &m, false), Action::Ahead);
         assert_eq!(plan(Some(&record("0.3.10", FP_A)), false, &m, false), Action::Repair);
         assert_eq!(plan(Some(&record("0.3.11", FP_A)), true, &m, true), Action::Repair);
+        assert_eq!(plan(Some(&record("0.3.12", FP_A)), true, &m, true), Action::Repair);
+    }
+
+    #[test]
+    fn probe_prefers_deployed_app_version_and_detects_ahead_of_release() {
+        let out = "HOME_DIR=/home/user\nVENV_OK=1\nAPP_VERSION=0.3.17\n__RECORD__\n{\"version\":\"0.3.16\",\"tag\":\"v0.3.16\",\"deps_fingerprint\":\"aaaa\"}\n__END__\n";
+        let probe = RemoteProbe::parse(out);
+        assert_eq!(probe.app_version, "0.3.17");
+        assert_eq!(probe.effective_version(), Some("0.3.17"));
+        assert!(probe.is_installed());
+
+        let m = manifest("0.3.16", FP_A);
+        assert_eq!(plan_probe(&probe, &m, false), Action::Ahead);
+        assert_eq!(plan_probe(&probe, &m, true), Action::Repair);
+
+        // Falls back to install.json when APP_VERSION is absent.
+        let legacy = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=1\n__RECORD__\n{\"version\":\"0.3.16\"}\n__END__\n",
+        );
+        assert_eq!(legacy.effective_version(), Some("0.3.16"));
+        assert_eq!(plan_probe(&legacy, &m, false), Action::UpToDate);
     }
 
     #[test]

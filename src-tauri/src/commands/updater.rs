@@ -11,8 +11,12 @@ use tauri::{AppHandle, State};
 use crate::commands::APP_VERSION;
 use crate::state::AppState;
 
-pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/jlcai09/chemssh-launcher/releases/latest/download/launcher-latest.json";
+const LATEST_RELEASE_URL: &str = "https://github.com/jlcai09/chemssh-launcher/releases/latest";
+
+#[tauri::command]
+pub fn open_launcher_release() -> Result<(), String> {
+    super::backend::open_with_system_association(LATEST_RELEASE_URL.as_ref())
+}
 
 /// Download sources in priority order: official GitHub first, then China mirror prefixes.
 const SOURCE_PREFIXES: &[&str] = &[
@@ -74,14 +78,36 @@ struct UpdaterInner {
     preferred_prefix: Option<String>,
     active_download_path: Option<PathBuf>,
     progress: UpdateProgress,
+    prepared: Option<PreparedUpdate>,
+}
+
+struct PreparedUpdate {
+    path: PathBuf,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DownloadResult {
+    cached: bool,
 }
 
 #[derive(Default)]
 pub struct UpdaterManager {
     inner: Mutex<UpdaterInner>,
+    operation: tokio::sync::Mutex<()>,
 }
 
 impl UpdaterManager {
+    fn mark_ready(&self, update: PreparedUpdate, cached: bool) -> DownloadResult {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prepared = Some(update);
+        inner.active_download_path = None;
+        inner.progress.phase = "ready".into();
+        inner.progress.percent = 100;
+        inner.progress.message = "verified".into();
+        DownloadResult { cached }
+    }
+
     pub fn snapshot(&self) -> UpdateProgress {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut progress = guard.progress.clone();
@@ -106,7 +132,6 @@ impl UpdaterManager {
         guard.preferred_prefix = Some(prefix);
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn ordered_prefixes(&self) -> Vec<String> {
         let preferred = self
             .inner
@@ -126,7 +151,6 @@ impl UpdaterManager {
         out
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn set_progress(&self, progress: UpdateProgress, download_path: Option<PathBuf>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.progress = progress;
@@ -185,10 +209,10 @@ pub(crate) fn is_valid_sha256(value: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, String> {
     use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|e| format!("failed to open downloaded file: {e}"))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("failed to open downloaded file: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -205,7 +229,7 @@ pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, String> {
 
 async fn run_curl(args: &[String], timeout_dur: Duration) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -237,8 +261,9 @@ pub async fn check_launcher_update(
     let mut saw_not_found_prefix: Option<String> = None;
     let mut fetched: Option<(ReleaseManifest, String)> = None;
 
+    let manifest_url = format!("{LATEST_RELEASE_URL}/download/launcher-latest.json");
     for (idx, &prefix) in SOURCE_PREFIXES.iter().enumerate() {
-        let url = apply_proxy_prefix(DEFAULT_MANIFEST_URL, prefix);
+        let url = apply_proxy_prefix(&manifest_url, prefix);
         // Official GitHub gets a short 2.5s connect timeout so users behind
         // slow/blocked networks fall back to China mirrors quickly.
         let (connect_timeout, max_time, exec_timeout) = if idx == 0 {
@@ -298,13 +323,16 @@ pub async fn check_launcher_update(
         }
     }
 
-    let (manifest, winning_prefix) = fetched.ok_or_else(|| {
-        format!("failed to check launcher updates from all sources: {last_err}")
-    })?;
+    let (manifest, winning_prefix) = fetched
+        .ok_or_else(|| format!("failed to check launcher updates from all sources: {last_err}"))?;
 
     state.updater.set_preferred_prefix(winning_prefix.clone());
     let current = APP_VERSION.to_string();
-    let latest = manifest.version.trim().trim_start_matches(['v', 'V']).to_string();
+    let latest = manifest
+        .version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
     let update_available = compare_versions(&latest, &current) == Ordering::Greater;
     let (download_url, sha256, size, has_win_asset) = match manifest.windows_x64 {
         Some(asset) => (asset.url, asset.sha256, asset.size, true),
@@ -330,86 +358,76 @@ pub fn get_launcher_update_progress(state: State<'_, AppState>) -> UpdateProgres
     state.updater.snapshot()
 }
 
-#[cfg(target_os = "windows")]
-fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
-    let probe = dir.join(format!(".chemssh-update-probe-{}.tmp", std::process::id()));
-    fs::write(&probe, b"ok").map_err(|e| {
-        format!(
-            "cannot write to launcher directory ({}): {e}. Move the executable to a user-writable folder or run as administrator.",
-            dir.display()
-        )
-    })?;
-    let _ = fs::remove_file(&probe);
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn spawn_windows_replace_script(
-    pid: u32,
-    current_exe: &Path,
-    new_exe: &Path,
-) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    let backup_exe = current_exe.with_extension("exe.old");
-    let script_path = std::env::temp_dir().join(format!("chemssh-launcher-update-{pid}.cmd"));
-
-    // Wait for the current process to exit, swap the executable with rollback on
-    // failure, launch the updated binary, and clean up the backup + script.
-    let script = format!(
-        "@echo off\r\n\
-setlocal\r\n\
-set \"PID={pid}\"\r\n\
-set \"TARGET={target}\"\r\n\
-set \"NEWEXE={new_exe}\"\r\n\
-set \"BACKUP={backup}\"\r\n\
-for /L %%i in (1,1,30) do (\r\n\
-  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n\
-  if errorlevel 1 goto :replace\r\n\
-  ping -n 2 127.0.0.1 >nul\r\n\
-)\r\n\
-:replace\r\n\
-if exist \"%BACKUP%\" del /f /q \"%BACKUP%\" >nul 2>&1\r\n\
-move /y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n\
-if errorlevel 1 goto :cleanup\r\n\
-move /y \"%NEWEXE%\" \"%TARGET%\" >nul 2>&1\r\n\
-if errorlevel 1 (\r\n\
-  move /y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
-  goto :cleanup\r\n\
-)\r\n\
-start \"\" \"%TARGET%\"\r\n\
-ping -n 3 127.0.0.1 >nul\r\n\
-if exist \"%BACKUP%\" del /f /q \"%BACKUP%\" >nul 2>&1\r\n\
-:cleanup\r\n\
-del /f /q \"%~f0\" >nul 2>&1\r\n",
-        pid = pid,
-        target = current_exe.display(),
-        new_exe = new_exe.display(),
-        backup = backup_exe.display(),
-    );
-
-    fs::write(&script_path, script)
-        .map_err(|e| format!("failed to write update helper script: {e}"))?;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    std::process::Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("failed to start update helper script: {e}"))?;
-
-    Ok(())
-}
-
 #[tauri::command]
-pub async fn install_launcher_update(
-    app: AppHandle,
+pub async fn download_launcher_update(
     state: State<'_, AppState>,
     download_url: String,
     sha256: String,
     total_size: Option<u64>,
-) -> Result<(), String> {
+) -> Result<DownloadResult, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("in-place portable self-update is currently supported on Windows".into());
+    }
+    let updater = &state.updater;
+    let _operation = updater
+        .operation
+        .try_lock()
+        .map_err(|_| "update already in progress")?;
+    if updater.snapshot().phase == "installing" {
+        return Err("update already installing".into());
+    }
+    updater
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .prepared = None;
+    let cache_dir = state.config_dir.join("update-cache");
+    let result = download_verified(
+        updater,
+        &cache_dir,
+        download_url,
+        sha256,
+        total_size,
+        fetch_update,
+    )
+    .await;
+    if let Err(error) = &result {
+        updater.set_progress(
+            UpdateProgress {
+                phase: "error".into(),
+                error: error.clone(),
+                ..Default::default()
+            },
+            None,
+        );
+    }
+    result
+}
+
+async fn fetch_update(candidate_url: String, path: PathBuf) -> Result<(), String> {
+    let args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "8".into(),
+        "--speed-time".into(),
+        "12".into(),
+        "--speed-limit".into(),
+        "1024".into(),
+        "-o".into(),
+        path.to_string_lossy().to_string(),
+        candidate_url,
+    ];
+    run_curl(&args, Duration::from_secs(600)).await.map(|_| ())
+}
+
+async fn download_verified<F: std::future::Future<Output = Result<(), String>>>(
+    updater: &UpdaterManager,
+    cache_dir: &Path,
+    download_url: String,
+    sha256: String,
+    total_size: Option<u64>,
+    mut fetch: impl FnMut(String, PathBuf) -> F,
+) -> Result<DownloadResult, String> {
     let trimmed_url = download_url.trim().to_string();
     if trimmed_url.is_empty()
         || (!trimmed_url.starts_with("https://") && !trimmed_url.starts_with("http://"))
@@ -421,135 +439,408 @@ pub async fn install_launcher_update(
         return Err("invalid update SHA-256 checksum".into());
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (&app, &state, total_size);
-        return Err("in-place portable self-update is currently supported on Windows".into());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("failed to locate current executable: {e}"))?;
-        let exe_dir = current_exe
-            .parent()
-            .ok_or_else(|| "could not determine executable directory".to_string())?;
-        ensure_dir_writable(exe_dir)?;
-
-        let total = total_size.unwrap_or(0);
-        let tmp_path = exe_dir.join(format!(
-            ".chemssh-launcher-update-{}.tmp",
-            std::process::id()
-        ));
-        let prefixes = state.updater.ordered_prefixes();
-        let mut last_err = String::new();
-        let mut downloaded_ok = false;
-
-        for prefix in prefixes {
-            let _ = fs::remove_file(&tmp_path);
-            let source = source_label(&prefix);
-            let candidate_url = apply_proxy_prefix(&trimmed_url, &prefix);
-            state.updater.set_progress(
+    // A single cache slot survives restarts. Only a verified replacement can evict it.
+    let cache_path = cache_dir.join("launcher.bin");
+    let total = total_size.unwrap_or(0);
+    if let Ok(meta) = fs::metadata(&cache_path) {
+        if meta.is_file() && (total == 0 || meta.len() == total) {
+            updater.set_progress(
                 UpdateProgress {
-                    phase: "downloading".into(),
-                    downloaded_bytes: 0,
-                    total_bytes: total,
-                    percent: 0,
-                    source: source.clone(),
-                    message: format!("downloading from {source}"),
-                    error: String::new(),
-                },
-                Some(tmp_path.clone()),
-            );
-
-            let args = vec![
-                "-fsSL".into(),
-                "--connect-timeout".into(),
-                "8".into(),
-                "--speed-time".into(),
-                "12".into(),
-                "--speed-limit".into(),
-                "1024".into(),
-                "-o".into(),
-                tmp_path.to_string_lossy().to_string(),
-                candidate_url,
-            ];
-
-            match run_curl(&args, Duration::from_secs(600)).await {
-                Ok(_) => {
-                    state.updater.set_progress(
-                        UpdateProgress {
-                            phase: "verifying".into(),
-                            downloaded_bytes: fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(total),
-                            total_bytes: total,
-                            percent: 99,
-                            source: source.clone(),
-                            message: "verifying SHA-256 checksum".into(),
-                            error: String::new(),
-                        },
-                        None,
-                    );
-                    let verify_path = tmp_path.clone();
-                    let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
-                        .await
-                        .map_err(|e| format!("checksum task failed: {e}"))??;
-                    if actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                        state.updater.set_preferred_prefix(prefix);
-                        downloaded_ok = true;
-                        break;
-                    }
-                    let _ = fs::remove_file(&tmp_path);
-                    last_err = format!(
-                        "SHA-256 mismatch from {source}: expected {expected_sha}, got {actual_sha}"
-                    );
-                }
-                Err(err) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    last_err = format!("{source}: {err}");
-                }
-            }
-        }
-
-        if !downloaded_ok {
-            state.updater.set_progress(
-                UpdateProgress {
-                    phase: "error".into(),
-                    error: last_err.clone(),
+                    phase: "verifying".into(),
+                    source: "cache".into(),
+                    downloaded_bytes: meta.len(),
+                    total_bytes: meta.len(),
                     ..Default::default()
                 },
                 None,
             );
-            return Err(format!("update download failed: {last_err}"));
+            let path = cache_path.clone();
+            let hash = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
+                .await
+                .map_err(|e| format!("checksum task failed: {e}"))??;
+            if hash == expected_sha {
+                return Ok(updater.mark_ready(
+                    PreparedUpdate {
+                        path: cache_path,
+                        sha256: expected_sha,
+                    },
+                    true,
+                ));
+            }
         }
+    }
+    fs::create_dir_all(cache_dir).map_err(|e| format!("cannot create update cache: {e}"))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".chemssh-update-")
+        .suffix(".tmp")
+        .tempfile_in(cache_dir)
+        .map_err(|e| format!("cannot write to update cache: {e}"))?
+        .into_temp_path();
+    let tmp_path = tmp.to_path_buf();
+    let prefixes = updater.ordered_prefixes();
+    let mut last_err = String::new();
 
-        state.updater.set_progress(
+    for prefix in prefixes {
+        let source = source_label(&prefix);
+        let candidate_url = apply_proxy_prefix(&trimmed_url, &prefix);
+        updater.set_progress(
             UpdateProgress {
-                phase: "installing".into(),
-                downloaded_bytes: total,
+                phase: "downloading".into(),
+                downloaded_bytes: 0,
                 total_bytes: total,
-                percent: 100,
-                source: String::new(),
-                message: "replacing executable and restarting".into(),
+                percent: 0,
+                source: source.clone(),
+                message: format!("downloading from {source}"),
                 error: String::new(),
+            },
+            Some(tmp_path.clone()),
+        );
+
+        match fetch(candidate_url, tmp_path.clone()).await {
+            Ok(_) => {
+                updater.set_progress(
+                    UpdateProgress {
+                        phase: "verifying".into(),
+                        downloaded_bytes: fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(total),
+                        total_bytes: total,
+                        percent: 99,
+                        source: source.clone(),
+                        message: "verifying SHA-256 checksum".into(),
+                        error: String::new(),
+                    },
+                    None,
+                );
+                let verify_path = tmp_path.clone();
+                let actual_sha =
+                    tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
+                        .await
+                        .map_err(|e| format!("checksum task failed: {e}"))??;
+                if actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                    tmp.persist(&cache_path)
+                        .map_err(|e| format!("cannot cache verified update: {e}"))?;
+                    updater.set_preferred_prefix(prefix);
+                    return Ok(updater.mark_ready(
+                        PreparedUpdate {
+                            path: cache_path,
+                            sha256: expected_sha,
+                        },
+                        false,
+                    ));
+                }
+                last_err = format!(
+                    "SHA-256 mismatch from {source}: expected {expected_sha}, got {actual_sha}"
+                );
+            }
+            Err(err) => {
+                last_err = format!("{source}: {err}");
+            }
+        }
+    }
+
+    Err(format!("update download failed: {last_err}"))
+}
+
+fn backup_path(exe: &Path, pid: u32) -> PathBuf {
+    exe.with_extension(format!("exe.{pid}.old"))
+}
+
+// Rename the running image on the same volume. Keep the original process
+// alive until CreateProcess succeeds so errors reach the update dialog.
+fn replace_and_launch(
+    exe: &Path,
+    update: PreparedUpdate,
+    launch: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    // Stage on the executable's volume. Rollback must never consume the cache.
+    let dir = exe
+        .parent()
+        .ok_or("could not determine executable directory")?;
+    let staged = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("cannot write to launcher directory: {e}"))?
+        .into_temp_path();
+    fs::copy(&update.path, &staged).map_err(|e| format!("cannot stage cached update: {e}"))?;
+    if compute_file_sha256(&staged)? != update.sha256 {
+        return Err("downloaded update changed after verification".into());
+    }
+    let backup = backup_path(exe, std::process::id());
+    if backup.exists() {
+        return Err(format!("backup already exists: {}", backup.display()));
+    }
+    fs::rename(exe, &backup).map_err(|e| format!("cannot move the current executable: {e}"))?;
+    let result = staged
+        .persist(exe)
+        .map_err(|e| e.error)
+        .and_then(|_| launch(exe));
+    if let Err(error) = result {
+        fs::rename(&backup, exe).map_err(|restore| {
+            format!(
+                "update failed: {error}. Restore failed: {restore}. Original: {}",
+                backup.display()
+            )
+        })?;
+        return Err(format!("update failed, original restored: {error}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn install_launcher_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sha256: String,
+) -> Result<(), String> {
+    let updater = &state.updater;
+    let _operation = updater
+        .operation
+        .try_lock()
+        .map_err(|_| "update already in progress")?;
+    let update = {
+        let mut inner = updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = sha256.trim().to_ascii_lowercase();
+        if inner.progress.phase != "ready"
+            || inner.prepared.as_ref().map(|u| &u.sha256) != Some(&expected)
+        {
+            return Err("download and verify this update first".into());
+        }
+        inner.progress.phase = "installing".into();
+        inner.prepared.take().unwrap()
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        replace_and_launch(&exe, update, |path| {
+            std::process::Command::new(path)
+                .arg("--wait-for-launcher")
+                .arg(std::process::id().to_string())
+                .spawn()
+                .map(|_| ())
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    if let Err(error) = result {
+        updater.set_progress(
+            UpdateProgress {
+                phase: "error".into(),
+                error: error.clone(),
+                ..Default::default()
             },
             None,
         );
+        return Err(error);
+    }
+    app.exit(0);
+    Ok(())
+}
 
-        spawn_windows_replace_script(std::process::id(), &current_exe, &tmp_path)?;
+#[cfg(target_os = "windows")]
+pub(crate) fn wait_for_previous_launcher() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--wait-for-launcher")) {
+        return;
+    }
+    let Some(pid) = args
+        .next()
+        .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
+    else {
+        return;
+    };
+    wait_and_clean_backup(pid);
+}
 
-        // Shut down cleanly so the OS releases the lock on the running `.exe`.
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            app_handle.exit(0);
-        });
-        Ok(())
+#[cfg(target_os = "windows")]
+fn wait_and_clean_backup(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: The handle belongs to this process and is closed once after waiting.
+    let exited = unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        } else {
+            let result = WaitForSingleObject(handle, 30_000);
+            CloseHandle(handle);
+            result == WAIT_OBJECT_0
+        }
+    };
+    if exited {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = fs::remove_file(backup_path(&exe, pid));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged_update(dir: &Path) -> PreparedUpdate {
+        let path = dir.join("launcher.bin");
+        fs::write(&path, b"new").unwrap();
+        let sha256 = compute_file_sha256(&path).unwrap();
+        PreparedUpdate { path, sha256 }
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reuses_verified_download_across_launcher_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("update-cache");
+        let exe = dir.path().join("launcher.exe");
+        fs::write(&exe, b"old").unwrap();
+        let sha = hex::encode(Sha256::digest(b"new"));
+        let mut requests = 0;
+        for retry in [false, true] {
+            let manager = UpdaterManager::default();
+            let result = download_verified(
+                &manager,
+                &cache,
+                "https://example.com/update.exe".into(),
+                sha.clone(),
+                Some(3),
+                |_, path| {
+                    requests += 1;
+                    std::future::ready(fs::write(path, b"new").map_err(|e| e.to_string()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.cached, retry);
+            assert_eq!(manager.snapshot().phase, "ready");
+            let update = manager.inner.lock().unwrap().prepared.take().unwrap();
+            let result = replace_and_launch(&exe, update, |_| {
+                if retry {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("failed to start"))
+                }
+            });
+            assert_eq!(result.is_ok(), retry);
+            assert_eq!(fs::read(&exe).unwrap(), if retry { b"new" } else { b"old" });
+        }
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_download_preserves_cache_and_same_size_corruption_triggers_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = staged_update(dir.path());
+        let manager = UpdaterManager::default();
+        let url = "https://example.com/update.exe";
+        let result = download_verified(
+            &manager,
+            dir.path(),
+            url.into(),
+            hex::encode(Sha256::digest(b"v2!")),
+            Some(3),
+            |_, path| async move { fs::write(path, b"bad").map_err(|e| e.to_string()) },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read(&cached.path).unwrap(), b"new");
+        fs::write(&cached.path, b"bad").unwrap();
+        let result = download_verified(
+            &manager,
+            dir.path(),
+            url.into(),
+            cached.sha256,
+            Some(3),
+            |_, path| async move { fs::write(path, b"new").map_err(|e| e.to_string()) },
+        )
+        .await
+        .unwrap();
+        assert!(!result.cached);
+        assert_eq!(fs::read(&cached.path).unwrap(), b"new");
+    }
+
+    // Run the test harness from a private copy so the running image really is
+    // locked by Windows. Only that copy can enter the replacement branch.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_replaces_running_launcher_and_starts_successor() {
+        use std::process::Command;
+        const TEST: &str =
+            "commands::updater::tests::windows_replaces_running_launcher_and_starts_successor";
+        const NAME: &str = "便携版 & 100%.exe";
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name() == Some(std::ffi::OsStr::new(NAME)) {
+            let dir = exe.parent().unwrap();
+            if let Ok(pid) = std::env::var("CHEMSSH_TEST_PREVIOUS_PID") {
+                let pid = pid.parse().unwrap();
+                wait_and_clean_backup(pid);
+                assert!(!backup_path(&exe, pid).exists());
+                fs::write(dir.join("restarted"), b"ok").unwrap();
+                return;
+            }
+            let mut update = staged_update(dir);
+            fs::copy(&exe, &update.path).unwrap();
+            update.sha256 = compute_file_sha256(&update.path).unwrap();
+            replace_and_launch(&exe, update, |target| {
+                Command::new(target)
+                    .args(["--exact", TEST])
+                    .env("CHEMSSH_TEST_PREVIOUS_PID", std::process::id().to_string())
+                    .spawn()?;
+                Ok(())
+            })
+            .unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(NAME);
+        fs::copy(exe, &target).unwrap();
+        let status = Command::new(&target)
+            .args(["--exact", TEST])
+            .env_remove("CHEMSSH_TEST_PREVIOUS_PID")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !dir.path().join("restarted").exists() {
+            assert!(std::time::Instant::now() < deadline, "restart timed out");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn update_launches_original_path_and_keeps_backup_until_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("启动器 & 100%.exe");
+        fs::write(&exe, b"old").unwrap();
+        replace_and_launch(&exe, staged_update(dir.path()), |target| {
+            assert_eq!(target, exe);
+            assert_eq!(fs::read(target)?, b"new");
+            assert_eq!(fs::read(backup_path(target, std::process::id()))?, b"old");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_launch_restores_the_previous_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("launcher.exe");
+        fs::write(&exe, b"old").unwrap();
+        let error = replace_and_launch(&exe, staged_update(dir.path()), |_| {
+            Err(std::io::Error::other("launch denied"))
+        })
+        .unwrap_err();
+        assert!(error.contains("launch denied"));
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(!backup_path(&exe, std::process::id()).exists());
+    }
+
+    #[test]
+    fn changed_download_is_rejected_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("launcher.exe");
+        fs::write(&exe, b"old").unwrap();
+        let update = staged_update(dir.path());
+        fs::write(&update.path, b"modified").unwrap();
+        assert!(replace_and_launch(&exe, update, |_| panic!("unexpected launch")).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+    }
 
     #[test]
     fn compare_versions_handles_semver_and_prefix() {

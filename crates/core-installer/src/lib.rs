@@ -15,8 +15,8 @@ pub mod options;
 pub mod script;
 
 pub use manifest::{
-    archive_urls, compare_versions, manifest_url, manifest_urls, plan, Action, ArchiveFile,
-    InstallRecord, Manifest, ManifestError, RemoteProbe, GITHUB_REPO,
+    archive_urls, compare_versions, manifest_url, manifest_urls, plan, plan_probe, Action,
+    ArchiveFile, InstallRecord, Manifest, ManifestError, RemoteProbe, GITHUB_REPO,
 };
 pub use options::{InstallDir, InstallerOptions, OptionsError};
 pub use script::{

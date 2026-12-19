@@ -47,7 +47,7 @@ If the remote ChemSSH port is already serving a reusable ChemSSH instance, the l
 - Optional reverse channel that lets the remote machine use a proxy running on your computer, including ChemSSH's own terminal tabs (see [Local Network Proxy](#local-network-proxy)).
 - Native Tauri v2 desktop host with a tabbed `/shell` workspace whose pinned first tab is the launcher page; `+` opens a blank tab with shortcuts to Launcher, Terminal, SFTP, and Backend.
 - One-click remote ChemSSH install, update, and repair from GitHub Releases (with configurable pip mirror defaulting to Aliyun, GitHub acceleration prefixes, SHA-256 verification, and best-effort optional `flashtraj` installation).
-- Built-in portable self-updater on Windows with optional startup update checks, automatic GitHub direct-or-mirror probing, SHA-256 verification, and atomic executable swap.
+- The Windows portable launcher supports optional startup update checks and automatic fallback from GitHub to mirrors. After download and SHA-256 verification, the dialog lists open tabs and active work. Choose **Update and restart** to replace the executable or **Later** to keep working.
 - Envelope-encrypted local secret vault (`secrets.vault.json`, AES-256-GCM) backed by a single root key in the OS credential store, with automatic migration and cleanup of legacy per-profile OS credentials, plus OpenSSH-compatible `known_hosts`.
 - Standalone SSH terminal at `/terminal` (reused automatically when opened from the Launcher) with an Xshell-style server sidebar and an embedded SFTP sidebar with resizable `Name` / `Size` / `Modified` columns.
 - Drag files or folders from the OS into the SSH terminal, or use the upload button in the bottom status bar, to upload them over SFTP with a progress ring.

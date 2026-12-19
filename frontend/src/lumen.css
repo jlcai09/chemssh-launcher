@@ -2131,9 +2131,21 @@ body .el-message .el-message-icon--error {
   width: fit-content;
 }
 
+.lumen-window .backend-row.backend-version-row {
+  display: flex;
+  flex-wrap: wrap;
+  padding-block: 5px;
+}
+
+.lumen-window .backend-version-row > span {
+  flex: 0 0 84px;
+}
+
 .lumen-window .backend-version-value {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

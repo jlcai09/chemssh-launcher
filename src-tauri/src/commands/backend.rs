@@ -58,42 +58,36 @@ pub(crate) fn open_path_in_system(path: &Path) -> Result<(), String> {
             });
         }
     }
-    #[cfg(target_os = "windows")]
-    return open_path_with_windows_association(path);
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(path).status();
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let status = open_path_with_linux_association(path);
+    open_with_system_association(path.as_os_str())
+}
 
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!(
-            "system file opener failed with exit status {}",
-            status
-                .code()
-                .map_or_else(|| "terminated by signal".into(), |code| code.to_string())
-        )),
-        Err(error) => Err(format!("could not start system file opener: {error}")),
-    }
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn open_with_system_association(target: &std::ffi::OsStr) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+
+    Command::new(opener)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "windows")]
-fn open_path_with_windows_association(path: &Path) -> Result<(), String> {
+pub(crate) fn open_with_system_association(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-    let path_wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let target_wide: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             operation.as_ptr(),
-            path_wide.as_ptr(),
+            target_wide.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOWNORMAL,
@@ -101,19 +95,11 @@ fn open_path_with_windows_association(path: &Path) -> Result<(), String> {
     };
     if result as isize <= 32 {
         Err(format!(
-            "Windows could not open the file (ShellExecute error {})",
+            "Windows could not open the target (ShellExecute error {})",
             result as isize
         ))
     } else {
         Ok(())
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn open_path_with_linux_association(path: &Path) -> std::io::Result<std::process::ExitStatus> {
-    match Command::new("gio").arg("open").arg(path).status() {
-        Ok(status) if status.success() => Ok(status),
-        _ => Command::new("xdg-open").arg(path).status(),
     }
 }
 
