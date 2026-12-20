@@ -11,7 +11,7 @@ use core_session::{
 };
 use core_ssh::{
     assemble_local_command, fetch_local_identity, port_warning, remove_proxy_bridge,
-    write_proxy_bridge, HostKeyPolicy, KnownHostsVerifier, LocalTunnel,
+    write_proxy_bridge, ChemSshIdentity, HostKeyPolicy, KnownHostsVerifier, LocalTunnel,
     ReverseProxyChannel, SshConnection, SshCredentials, SshError,
 };
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -1640,6 +1640,45 @@ async fn finish_remote_startup(
                 )
                 .await;
         }
+        Ok(check) if check.port_in_use => {
+            // Rust `chemssh --check-port` reports JSON `{"in_use": true}` without verifying identity;
+            // confirm via `/api/system/identity` before reusing, and fail startup if unverified so an
+            // unrelated HTTP service cannot cause a false-ready health check.
+            let identity_res = connection
+                .fetch_remote_identity(
+                    &profile.remote_host,
+                    profile.remote_port,
+                    security_token.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            match decide_occupied_port_outcome(
+                &profile.remote_host,
+                profile.remote_port,
+                identity_res,
+            ) {
+                OccupiedPortOutcome::Reuse(log_line) => {
+                    reusable_remote = true;
+                    sessions
+                        .push_log(&profile.id, &profile.name, &logs, log_line)
+                        .await;
+                }
+                OccupiedPortOutcome::Fail(err_msg) => {
+                    if !check.output.is_empty() {
+                        sessions
+                            .push_log(
+                                &profile.id,
+                                &profile.name,
+                                &logs,
+                                format!("[check-port] {}", check.output),
+                            )
+                            .await;
+                    }
+                    fail_remote_startup(&active, &state, err_msg).await;
+                    return;
+                }
+            }
+        }
         Ok(check) if !check.output.is_empty() => {
             sessions
                 .push_log(
@@ -2119,6 +2158,11 @@ async fn refresh_session_identity_and_warm_bridge(
     } else {
         "ChemSSH identity"
     };
+    let rt_suffix = if identity.runtime.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", identity.runtime.trim())
+    };
     state
         .sessions
         .push_log(
@@ -2126,7 +2170,7 @@ async fn refresh_session_identity_and_warm_bridge(
             &profile.name,
             &state.launcher_logs,
             format!(
-                "{scope} OK: pid {}, version {}",
+                "{scope} OK: pid {}, version {}{rt_suffix}",
                 identity.pid, identity.project_version
             ),
         )
@@ -2740,5 +2784,62 @@ mod tests {
             ]
         );
         assert_eq!(delta_seq, (MAX_LOG_LINES + 5) as u64);
+    }
+
+    #[test]
+    fn occupied_port_fails_when_identity_cannot_be_verified() {
+        let verified = ChemSshIdentity {
+            app: "chemssh".into(),
+            runtime: "rust".into(),
+            project_version: "0.4.0".into(),
+            pid: 4321,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_occupied_port_outcome("127.0.0.1", 8888, Ok(verified)),
+            OccupiedPortOutcome::Reuse(
+                "remote ChemSSH is reusable (pid 4321, version 0.4.0 (rust)); starting tunnel without launching another server".into()
+            )
+        );
+        match decide_occupied_port_outcome(
+            "127.0.0.1",
+            8888,
+            Err("unexpected identity app \"other\"".into()),
+        ) {
+            OccupiedPortOutcome::Fail(msg) => {
+                assert!(msg.contains("127.0.0.1:8888"));
+                assert!(msg.contains("could not be verified as a reusable ChemSSH server"));
+            }
+            OccupiedPortOutcome::Reuse(line) => panic!("must not reuse unverified port: {line}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OccupiedPortOutcome {
+    Reuse(String),
+    Fail(String),
+}
+
+fn decide_occupied_port_outcome(
+    host: &str,
+    port: u16,
+    identity_res: Result<ChemSshIdentity, String>,
+) -> OccupiedPortOutcome {
+    match identity_res {
+        Ok(identity) => {
+            let rt_suffix = if identity.runtime.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", identity.runtime.trim())
+            };
+            OccupiedPortOutcome::Reuse(format!(
+                "remote ChemSSH is reusable (pid {}, version {}{rt_suffix}); starting tunnel without launching another server",
+                identity.pid, identity.project_version
+            ))
+        }
+        Err(err) => OccupiedPortOutcome::Fail(format!(
+            "remote port {host}:{port} is already in use and could not be verified as a reusable ChemSSH server: {err}"
+        )),
     }
 }

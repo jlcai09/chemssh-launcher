@@ -114,14 +114,20 @@ interface InstallerOptions {
   ignore_pre_start: boolean
 }
 
+type BackendRuntime = 'python' | 'rust'
+
 interface InstallerCheck {
   install_dir: string
   installed: boolean
   installed_version: string
+  installed_runtime?: BackendRuntime | null
   latest_version: string
+  latest_runtime?: BackendRuntime
   action: 'install' | 'repair' | 'update_fast' | 'update_full' | 'up_to_date' | 'ahead'
   deps_changed: boolean
+  runtime_switch?: boolean
   venv_ok: boolean
+  rust_ok?: boolean
 }
 
 interface InstallerProgress {
@@ -190,14 +196,33 @@ const primaryLabel = computed(() => {
 const summary = computed(() => {
   const s = status.value
   if (!s) return ''
+  const isRustTarget = s.latest_runtime === 'rust'
   const params = { installed: s.installed_version || '-', latest: s.latest_version }
   switch (s.action) {
-    case 'install': return t('launcher.installerNotInstalled', params)
-    case 'update_fast': return t('launcher.installerUpdateFast', params)
-    case 'update_full': return t('launcher.installerUpdateFull', params)
-    case 'repair': return t('launcher.installerRepairNeeded', params)
-    case 'ahead': return t('launcher.installerAhead', params)
-    default: return t('launcher.installerUpToDate', params)
+    case 'install':
+      return t(isRustTarget ? 'launcher.installerNotInstalledRust' : 'launcher.installerNotInstalled', params)
+    case 'update_fast':
+      return t(isRustTarget ? 'launcher.installerUpdateFastRust' : 'launcher.installerUpdateFast', params)
+    case 'update_full':
+      if (s.runtime_switch) {
+        return t(
+          isRustTarget ? 'launcher.installerSwitchToRust' : 'launcher.installerSwitchToPython',
+          params
+        )
+      }
+      return t('launcher.installerUpdateFull', params)
+    case 'repair':
+      if (s.runtime_switch) {
+        return t(
+          isRustTarget ? 'launcher.installerSwitchToRust' : 'launcher.installerSwitchToPython',
+          params
+        )
+      }
+      return t(isRustTarget ? 'launcher.installerRepairNeededRust' : 'launcher.installerRepairNeeded', params)
+    case 'ahead':
+      return t('launcher.installerAhead', params)
+    default:
+      return t(isRustTarget ? 'launcher.installerUpToDateRust' : 'launcher.installerUpToDate', params)
   }
 })
 
@@ -321,13 +346,19 @@ async function run(mode: 'auto' | 'repair') {
 
 async function repair() {
   const s = status.value
+  const isRustTarget = s?.latest_runtime === 'rust'
   const message =
     s?.action === 'ahead'
-      ? t('launcher.installerRepairAheadConfirm', {
-          installed: s.installed_version || '-',
-          latest: s.latest_version
-        })
-      : t('launcher.installerRepairConfirm')
+      ? t(
+          isRustTarget
+            ? 'launcher.installerRepairAheadConfirmRust'
+            : 'launcher.installerRepairAheadConfirm',
+          {
+            installed: s.installed_version || '-',
+            latest: s.latest_version
+          }
+        )
+      : t(isRustTarget ? 'launcher.installerRepairConfirmRust' : 'launcher.installerRepairConfirm')
   try {
     await ElMessageBox.confirm(message, t('launcher.installerRepair'), { type: 'warning' })
   } catch {
@@ -339,7 +370,11 @@ async function repair() {
 async function apply() {
   try {
     await ElMessageBox.confirm(t('launcher.installerApplyConfirm'), t('launcher.installerApply'), { type: 'warning' })
-    const profile = await postJSON<Profile>('/api/installer/apply', payload())
+    const runtime =
+      phase.value === 'done'
+        ? (status.value?.latest_runtime ?? status.value?.installed_runtime)
+        : (status.value?.installed_runtime ?? status.value?.latest_runtime)
+    const profile = await postJSON<Profile>('/api/installer/apply', payload(runtime ? { runtime } : {}))
     ElMessage.success(t('launcher.installerApplied'))
     emit('applied', profile)
   } catch (error) {

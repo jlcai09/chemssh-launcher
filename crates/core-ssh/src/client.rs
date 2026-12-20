@@ -173,8 +173,24 @@ pub struct ExecOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckPortResult {
     pub reusable: bool,
+    pub port_in_use: bool,
     pub output: String,
     pub exit_code: Option<u32>,
+}
+
+fn parse_check_port_in_use(output: &str) -> bool {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(in_use) = value.get("in_use").and_then(|v| v.as_bool()) {
+                return in_use;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,6 +199,8 @@ pub struct ChemSshIdentity {
     pub app: String,
     #[serde(default)]
     pub service: String,
+    #[serde(default)]
+    pub runtime: String,
     #[serde(default)]
     pub project_version: String,
     #[serde(default)]
@@ -713,8 +731,10 @@ impl SshConnection {
         let reusable = combined
             .to_ascii_lowercase()
             .contains("used by a reusable chemssh server");
+        let port_in_use = reusable || parse_check_port_in_use(&output.stdout);
         Ok(CheckPortResult {
             reusable,
+            port_in_use,
             output: combined.trim().to_string(),
             exit_code: output.exit_code,
         })
@@ -1116,11 +1136,17 @@ where
                     identity.app
                 )));
             }
-        } else if !identity.service.is_empty() && !identity.service.eq_ignore_ascii_case("chemssh") {
-            return Err(SshError::Protocol(format!(
-                "unexpected identity service {:?}",
-                identity.service
-            )));
+        } else if !identity.service.is_empty() {
+            if !identity.service.eq_ignore_ascii_case("chemssh") {
+                return Err(SshError::Protocol(format!(
+                    "unexpected identity service {:?}",
+                    identity.service
+                )));
+            }
+        } else {
+            return Err(SshError::Protocol(
+                "ChemSSH identity missing required app/service marker".into(),
+            ));
         }
         Ok(identity)
     })
@@ -1549,7 +1575,22 @@ mod tests {
         profile.start_command = "chemssh --config config.yaml".into();
         let res = ssh_conn.run_check_port_command(&profile, &[]).await.unwrap();
         assert!(res.reusable);
+        assert!(res.port_in_use);
         assert_eq!(res.exit_code, Some(0));
+    }
+
+    #[test]
+    fn parses_rust_check_port_json_output() {
+        assert!(parse_check_port_in_use(
+            "{\"host\":\"127.0.0.1\",\"port\":8888,\"in_use\":true}\n"
+        ));
+        assert!(parse_check_port_in_use(
+            "noise line\n{\"host\":\"127.0.0.1\",\"in_use\":true,\"port\":8888}\n"
+        ));
+        assert!(!parse_check_port_in_use(
+            "{\"host\":\"127.0.0.1\",\"port\":8888,\"in_use\":false}\n"
+        ));
+        assert!(!parse_check_port_in_use("Port 8888 is free\n"));
     }
 
     #[tokio::test]
@@ -1609,6 +1650,33 @@ mod tests {
         let unrestricted: ChemSshIdentity =
             serde_json::from_str(r#"{"app":"chemssh","allow_outside_root":true}"#).unwrap();
         assert!(unrestricted.allow_outside_root);
+    }
+
+    #[tokio::test]
+    async fn fetch_local_identity_rejects_missing_app_and_service_marker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            let json = r#"{"pid":123}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let err = fetch_local_identity("127.0.0.1", addr.port(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("missing required app/service marker"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

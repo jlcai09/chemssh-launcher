@@ -16,13 +16,45 @@ pub struct ArchiveFile {
     pub sha256: String,
 }
 
+/// Backend runtime flavor of a ChemSSH release or remote installation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendRuntime {
+    /// Legacy Python/FastAPI backend installed in `<dir>/.venv`.
+    #[default]
+    Python,
+    /// Standalone compiled Rust binary (`<dir>/app/chemssh`).
+    Rust,
+}
+
+impl BackendRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendRuntime::Python => "python",
+            BackendRuntime::Rust => "rust",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "python" => Some(BackendRuntime::Python),
+            "rust" => Some(BackendRuntime::Rust),
+            _ => None,
+        }
+    }
+}
+
 /// `latest.json` published next to each GitHub release.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Manifest {
     pub version: String,
     pub tag: String,
+    /// Release backend runtime; legacy releases omit this field and default to `python`.
+    #[serde(default)]
+    pub runtime: BackendRuntime,
     /// Fingerprint of everything that decides whether the virtualenv needs a rebuild
-    /// (dependencies, python requirement, entry points, constraints).
+    /// (dependencies, python requirement, entry points, constraints). Rust releases
+    /// may publish `"rust-binary"` or omit this field.
     #[serde(default)]
     pub deps_fingerprint: String,
     pub files: Vec<ArchiveFile>,
@@ -43,8 +75,23 @@ impl Manifest {
         if !is_safe_token(&self.tag) {
             return Err(ManifestError::Invalid("tag contains unsupported characters".into()));
         }
-        if !self.deps_fingerprint.is_empty() && !is_hex64(&self.deps_fingerprint) {
-            return Err(ManifestError::Invalid("deps_fingerprint must be 64 hex characters".into()));
+        let fp_ok = match self.runtime {
+            BackendRuntime::Python => {
+                self.deps_fingerprint.is_empty() || is_hex64(&self.deps_fingerprint)
+            }
+            BackendRuntime::Rust => {
+                self.deps_fingerprint.is_empty()
+                    || self.deps_fingerprint.eq_ignore_ascii_case("rust-binary")
+                    || is_hex64(&self.deps_fingerprint)
+            }
+        };
+        if !fp_ok {
+            return Err(ManifestError::Invalid(match self.runtime {
+                BackendRuntime::Python => "deps_fingerprint must be 64 hex characters".into(),
+                BackendRuntime::Rust => {
+                    "deps_fingerprint must be empty, 'rust-binary', or 64 hex characters".into()
+                }
+            }));
         }
         for file in &self.files {
             if !is_safe_token(&file.name) || file.name.contains('/') {
@@ -55,6 +102,10 @@ impl Manifest {
             }
         }
         self.archive().map(|_| ())
+    }
+
+    pub fn is_rust(&self) -> bool {
+        self.runtime == BackendRuntime::Rust
     }
 
     /// The `.tar.gz` release archive.
@@ -74,6 +125,8 @@ pub struct InstallRecord {
     #[serde(default)]
     pub tag: String,
     #[serde(default)]
+    pub runtime: BackendRuntime,
+    #[serde(default)]
     pub deps_fingerprint: String,
     #[serde(default)]
     pub installed_at: String,
@@ -84,6 +137,8 @@ pub struct InstallRecord {
 pub struct RemoteProbe {
     pub home: String,
     pub venv_ok: bool,
+    pub rust_ok: bool,
+    pub app_runtime: Option<BackendRuntime>,
     pub app_version: String,
     pub record: Option<InstallRecord>,
 }
@@ -110,6 +165,10 @@ impl RemoteProbe {
                 probe.home = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("VENV_OK=") {
                 probe.venv_ok = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("RUST_OK=") {
+                probe.rust_ok = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("APP_RUNTIME=") {
+                probe.app_runtime = BackendRuntime::parse(v);
             } else if let Some(v) = line.strip_prefix("APP_VERSION=") {
                 probe.app_version = v.trim().to_string();
             }
@@ -121,7 +180,7 @@ impl RemoteProbe {
     }
 
     /// The installed version on the server: prefers the actual deployed `app` code
-    /// version over `install.json` so manual overlay deployments are detected accurately.
+    /// or binary version over `install.json` so manual overlay deployments are detected accurately.
     pub fn effective_version(&self) -> Option<&str> {
         let app = self.app_version.trim();
         if !app.is_empty() {
@@ -133,8 +192,25 @@ impl RemoteProbe {
             .filter(|v| !v.is_empty())
     }
 
+    /// The installed runtime on the server: prefers the probed deployment over `install.json`.
+    pub fn effective_runtime(&self) -> Option<BackendRuntime> {
+        if let Some(rt) = self.app_runtime {
+            return Some(rt);
+        }
+        self.record.as_ref().map(|r| r.runtime)
+    }
+
+    pub fn is_healthy(&self, runtime: BackendRuntime) -> bool {
+        match runtime {
+            BackendRuntime::Python => self.venv_ok,
+            BackendRuntime::Rust => self.rust_ok,
+        }
+    }
+
     pub fn is_installed(&self) -> bool {
-        self.record.is_some() || !self.app_version.trim().is_empty()
+        self.record.is_some()
+            || !self.app_version.trim().is_empty()
+            || self.app_runtime.is_some()
     }
 }
 
@@ -167,31 +243,54 @@ impl Action {
     }
 }
 
-/// Decides what to do from a remote probe. `force_repair` always rebuilds the virtualenv.
+/// Decides what to do from a remote probe. `force_repair` always repairs/reinstalls.
 pub fn plan_probe(probe: &RemoteProbe, manifest: &Manifest, force_repair: bool) -> Action {
     let Some(installed_version) = probe.effective_version() else {
         return Action::Install;
     };
-    if force_repair || !probe.venv_ok {
+    if force_repair {
         return Action::Repair;
     }
-    match compare_versions(&manifest.version, installed_version) {
+    let installed_runtime = probe.effective_runtime().unwrap_or(BackendRuntime::Python);
+    let version_cmp = compare_versions(&manifest.version, installed_version);
+    if installed_runtime != manifest.runtime {
+        return match version_cmp {
+            std::cmp::Ordering::Less => Action::Ahead,
+            std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {
+                // Switching back to Python requires a working virtualenv; if the Rust install
+                // has no healthy `.venv`, run `Repair` so the installer creates/recreates it.
+                if manifest.runtime == BackendRuntime::Python && !probe.venv_ok {
+                    Action::Repair
+                } else {
+                    Action::UpdateFull
+                }
+            }
+        };
+    }
+    if !probe.is_healthy(manifest.runtime) {
+        return Action::Repair;
+    }
+    match version_cmp {
         std::cmp::Ordering::Less => Action::Ahead,
         std::cmp::Ordering::Equal => Action::UpToDate,
-        std::cmp::Ordering::Greater => {
-            let record_fp = probe
-                .record
-                .as_ref()
-                .map(|r| r.deps_fingerprint.as_str())
-                .unwrap_or("");
-            let same_deps = !manifest.deps_fingerprint.is_empty()
-                && manifest.deps_fingerprint.eq_ignore_ascii_case(record_fp);
-            if same_deps {
-                Action::UpdateFast
-            } else {
-                Action::UpdateFull
+        std::cmp::Ordering::Greater => match manifest.runtime {
+            // Compiled Rust releases are self-contained binaries with no Python virtualenv to rebuild.
+            BackendRuntime::Rust => Action::UpdateFast,
+            BackendRuntime::Python => {
+                let record_fp = probe
+                    .record
+                    .as_ref()
+                    .map(|r| r.deps_fingerprint.as_str())
+                    .unwrap_or("");
+                let same_deps = !manifest.deps_fingerprint.is_empty()
+                    && manifest.deps_fingerprint.eq_ignore_ascii_case(record_fp);
+                if same_deps {
+                    Action::UpdateFast
+                } else {
+                    Action::UpdateFull
+                }
             }
-        }
+        },
     }
 }
 
@@ -275,6 +374,20 @@ mod tests {
         Manifest {
             version: version.into(),
             tag: format!("v{version}"),
+            runtime: BackendRuntime::Python,
+            deps_fingerprint: fp.into(),
+            files: vec![ArchiveFile {
+                name: format!("chemssh-{version}.tar.gz"),
+                sha256: FP_A.into(),
+            }],
+        }
+    }
+
+    fn rust_manifest(version: &str, fp: &str) -> Manifest {
+        Manifest {
+            version: version.into(),
+            tag: format!("v{version}"),
+            runtime: BackendRuntime::Rust,
             deps_fingerprint: fp.into(),
             files: vec![ArchiveFile {
                 name: format!("chemssh-{version}.tar.gz"),
@@ -402,8 +515,89 @@ mod tests {
         let p = RemoteProbe::parse(out);
         assert_eq!(p.home, "/home/user");
         assert!(p.venv_ok);
+        assert_eq!(p.effective_runtime(), Some(BackendRuntime::Python));
         assert_eq!(p.record.unwrap().version, "0.3.10");
-        let empty = RemoteProbe::parse("HOME_DIR=/h\nVENV_OK=0\n__RECORD__\n\n__END__\n");
-        assert!(empty.record.is_none() && !empty.venv_ok);
+        let empty = RemoteProbe::parse("HOME_DIR=/h\nVENV_OK=0\nRUST_OK=0\n__RECORD__\n\n__END__\n");
+        assert!(empty.record.is_none() && !empty.venv_ok && !empty.rust_ok);
+    }
+
+    #[test]
+    fn parses_rust_manifest_and_validates_fingerprint_by_runtime() {
+        let text = format!(
+            r#"{{"version":"0.4.0","tag":"v0.4.0","runtime":"rust","deps_fingerprint":"rust-binary",
+            "files":[{{"name":"chemssh-0.4.0.tar.gz","sha256":"{FP_A}"}}]}}"#
+        );
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.runtime, BackendRuntime::Rust);
+        assert!(m.is_rust());
+
+        // Legacy Python manifest rejects non-hex deps_fingerprint.
+        let bad_py = format!(
+            r#"{{"version":"0.3.17","tag":"v0.3.17","deps_fingerprint":"rust-binary",
+            "files":[{{"name":"chemssh-0.3.17.tar.gz","sha256":"{FP_A}"}}]}}"#
+        );
+        assert!(Manifest::parse(&bad_py).is_err());
+
+        // Legacy Python manifest omits runtime and defaults to Python.
+        let ok_py = format!(
+            r#"{{"version":"0.3.17","tag":"v0.3.17","deps_fingerprint":"{FP_B}",
+            "files":[{{"name":"chemssh-0.3.17.tar.gz","sha256":"{FP_A}"}}]}}"#
+        );
+        assert_eq!(Manifest::parse(&ok_py).unwrap().runtime, BackendRuntime::Python);
+    }
+
+    #[test]
+    fn plan_handles_python_to_rust_and_rust_updates() {
+        let py_0317 = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=1\nRUST_OK=0\nAPP_RUNTIME=python\nAPP_VERSION=0.3.17\n__RECORD__\n{\"version\":\"0.3.17\"}\n__END__\n",
+        );
+        let rust_040 = rust_manifest("0.4.0", "rust-binary");
+        assert_eq!(plan_probe(&py_0317, &rust_040, false), Action::UpdateFull);
+        assert_eq!(plan_probe(&py_0317, &rust_040, true), Action::Repair);
+
+        // Same version switching runtime also triggers UpdateFull.
+        let rust_0317 = rust_manifest("0.3.17", "rust-binary");
+        assert_eq!(plan_probe(&py_0317, &rust_0317, false), Action::UpdateFull);
+
+        // Healthy Rust 0.4.0 -> Rust 0.4.1 is fast binary swap.
+        let installed_rust = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=0\nRUST_OK=1\nAPP_RUNTIME=rust\nAPP_VERSION=0.4.0\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"rust\"}\n__END__\n",
+        );
+        assert_eq!(installed_rust.effective_runtime(), Some(BackendRuntime::Rust));
+        assert_eq!(installed_rust.effective_version(), Some("0.4.0"));
+        assert_eq!(plan_probe(&installed_rust, &rust_040, false), Action::UpToDate);
+        let rust_041 = rust_manifest("0.4.1", "rust-binary");
+        assert_eq!(plan_probe(&installed_rust, &rust_041, false), Action::UpdateFast);
+
+        // Broken Rust binary requires Repair even when versions match.
+        let broken_rust = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=0\nRUST_OK=0\nAPP_RUNTIME=rust\nAPP_VERSION=\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"rust\"}\n__END__\n",
+        );
+        assert_eq!(plan_probe(&broken_rust, &rust_040, false), Action::Repair);
+
+        // Server running Rust 0.4.0 is Ahead of a legacy Python 0.3.17 manifest.
+        let py_manifest_0317 = manifest("0.3.17", FP_A);
+        assert_eq!(plan_probe(&installed_rust, &py_manifest_0317, false), Action::Ahead);
+
+        // Same-version Rust -> Python with a healthy `.venv` switches via UpdateFull;
+        // without `.venv`, it must use Repair so the installer creates the virtualenv.
+        let py_manifest_040 = manifest("0.4.0", FP_A);
+        let installed_rust_with_venv = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=1\nRUST_OK=1\nAPP_RUNTIME=rust\nAPP_VERSION=0.4.0\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"rust\",\"deps_fingerprint\":\"rust-binary\"}\n__END__\n",
+        );
+        assert_eq!(
+            plan_probe(&installed_rust_with_venv, &py_manifest_040, false),
+            Action::UpdateFull
+        );
+        assert_eq!(
+            plan_probe(&installed_rust, &py_manifest_040, false),
+            Action::Repair
+        );
+        let after_py_switch = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=1\nRUST_OK=0\nAPP_RUNTIME=python\nAPP_VERSION=0.4.0\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"python\",\"deps_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n__END__\n",
+        );
+        assert_eq!(after_py_switch.effective_runtime(), Some(BackendRuntime::Python));
+        assert_eq!(after_py_switch.effective_version(), Some("0.4.0"));
+        assert_eq!(plan_probe(&after_py_switch, &py_manifest_040, false), Action::UpToDate);
     }
 }

@@ -589,8 +589,15 @@ test('maps installer routes to Tauri commands', () => {
   })
   assert.deepEqual(resolveTauriCommand('/api/installer/apply', 'POST', { profile_id: 'p1' }), {
     command: 'installer_apply_profile',
-    args: { profileId: 'p1', options: {} },
+    args: { profileId: 'p1', options: {}, runtime: null },
   })
+  assert.deepEqual(
+    resolveTauriCommand('/api/installer/apply', 'POST', { profile_id: 'p1', runtime: 'rust' }),
+    {
+      command: 'installer_apply_profile',
+      args: { profileId: 'p1', options: {}, runtime: 'rust' },
+    },
+  )
 })
 
 test('maps compress routes without pre-locking colliding names and forwards backend archive name', async () => {

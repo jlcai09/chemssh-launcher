@@ -744,7 +744,11 @@ export function resolveTauriCommand(
   if (pathname === '/api/installer/apply' && verb === 'POST') {
     return {
       command: 'installer_apply_profile',
-      args: { profileId: body.profile_id ?? body.id ?? '', options: body.options ?? {} },
+      args: {
+        profileId: body.profile_id ?? body.id ?? '',
+        options: body.options ?? {},
+        runtime: body.runtime ?? null,
+      },
     }
   }
   if (pathname === '/api/updater/check' && verb === 'GET') {

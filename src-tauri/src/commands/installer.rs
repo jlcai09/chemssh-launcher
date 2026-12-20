@@ -13,8 +13,8 @@ use std::time::Duration;
 use core_config::{proxy_env_pairs, EnvPair, Profile, ProfileStore};
 use core_installer::{
     archive_urls, build_install_script, build_probe_script, manifest_urls, plan_probe,
-    proxy_exports, shell_quote, Action, InstallDir, InstallerOptions, Manifest, RemoteProbe,
-    ScriptParams, EXIT_DOWNLOAD_FAILED,
+    proxy_exports, shell_quote, Action, BackendRuntime, InstallDir, InstallerOptions, Manifest,
+    RemoteProbe, ScriptParams, EXIT_DOWNLOAD_FAILED,
 };
 use core_ssh::{HostKeyPolicy, KnownHostsVerifier, ReverseProxyChannel, SshConnection};
 use russh_sftp::protocol::OpenFlags;
@@ -151,11 +151,16 @@ pub struct InstallerCheck {
     pub install_dir: String,
     pub installed: bool,
     pub installed_version: String,
+    pub installed_runtime: Option<BackendRuntime>,
     pub latest_version: String,
+    pub latest_runtime: BackendRuntime,
     pub action: Action,
-    /// True when an update also has to reinstall Python dependencies.
+    /// True when an update also has to reinstall Python dependencies or switch runtimes.
     pub deps_changed: bool,
+    /// True when the planned update switches between legacy Python and Rust runtimes.
+    pub runtime_switch: bool,
     pub venv_ok: bool,
+    pub rust_ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -398,6 +403,10 @@ impl Prepared {
     }
 
     fn check(&self) -> InstallerCheck {
+        let installed_runtime = self.probe.effective_runtime();
+        let runtime_switch = self.probe.is_installed()
+            && installed_runtime.is_some_and(|rt| rt != self.manifest.runtime)
+            && self.action == Action::UpdateFull;
         InstallerCheck {
             install_dir: self.dir.resolve(&self.probe.home),
             installed: self.probe.is_installed(),
@@ -406,10 +415,14 @@ impl Prepared {
                 .effective_version()
                 .unwrap_or_default()
                 .to_string(),
+            installed_runtime,
             latest_version: self.manifest.version.clone(),
+            latest_runtime: self.manifest.runtime,
             action: self.action,
             deps_changed: self.action == Action::UpdateFull,
+            runtime_switch,
             venv_ok: self.probe.venv_ok,
+            rust_ok: self.probe.rust_ok,
         }
     }
 }
@@ -654,15 +667,19 @@ async fn run_job_inner(prep: &Prepared, job: &Arc<InstallerJob>) -> Result<(), S
         );
     }
     job.push_line(format!(
-        "[installer] {} ChemSSH {} in {}",
+        "[installer] {} ChemSSH {} ({}) in {}",
         match prep.action {
             Action::Install => "installing",
             Action::Repair => "repairing",
             Action::UpdateFast => "updating files of",
+            Action::UpdateFull if prep.probe.is_installed()
+                && prep.probe.effective_runtime() != Some(prep.manifest.runtime) =>
+                "switching runtime to",
             Action::UpdateFull => "updating (with dependencies)",
             Action::UpToDate | Action::Ahead => "checking",
         },
         prep.manifest.version,
+        prep.manifest.runtime.as_str(),
         prep.dir.resolve(&prep.probe.home)
     ));
 
@@ -801,6 +818,7 @@ pub fn installer_apply_profile(
     state: State<'_, AppState>,
     profile_id: String,
     options: InstallerOptions,
+    runtime: Option<BackendRuntime>,
 ) -> Result<Profile, String> {
     let dir = options.dir().map_err(|e| e.to_string())?;
     let mut profile = state.profiles.get(&profile_id).map_err(|e| e.to_string())?;
@@ -808,7 +826,8 @@ pub fn installer_apply_profile(
         return Err("one-click install needs a remote profile".into());
     }
     let expr = dir.shell_expr();
-    let (pre_start, start) = profile_commands(&profile.pre_start_commands, &expr);
+    let rt = runtime.unwrap_or(BackendRuntime::Python);
+    let (pre_start, start) = profile_commands(&profile.pre_start_commands, &expr, rt);
     profile.pre_start_commands = pre_start;
     profile.start_command = start;
     profile.validate().map_err(|e| e.to_string())?;
@@ -820,7 +839,11 @@ fn is_cd_command_line(line: &str) -> bool {
     trimmed == "cd" || trimmed.starts_with("cd ") || trimmed.starts_with("cd\t")
 }
 
-fn profile_commands(existing_pre_start: &str, dir_expr: &str) -> (String, String) {
+fn profile_commands(
+    existing_pre_start: &str,
+    dir_expr: &str,
+    runtime: BackendRuntime,
+) -> (String, String) {
     let cd_line = format!("cd \"{dir_expr}/app\"");
     // Drop previous `cd ...` lines so an obsolete directory (e.g. an older ChemSSH
     // install path) does not abort startup under `set -e` before reaching the new dir,
@@ -838,9 +861,11 @@ fn profile_commands(existing_pre_start: &str, dir_expr: &str) -> (String, String
         pre_start.push('\n');
     }
     pre_start.push_str(&cd_line);
-    let start = format!(
-        "unset PS1\n\"{dir_expr}/.venv/bin/chemssh\" --config \"{dir_expr}/config.yaml\""
-    );
+    let bin_path = match runtime {
+        BackendRuntime::Rust => format!("{dir_expr}/app/chemssh"),
+        BackendRuntime::Python => format!("{dir_expr}/.venv/bin/chemssh"),
+    };
+    let start = format!("unset PS1\n\"{bin_path}\" --config \"{dir_expr}/config.yaml\"");
     (pre_start, start)
 }
 
@@ -884,23 +909,35 @@ mod tests {
 
     #[test]
     fn profile_commands_use_installed_layout_and_replace_old_cd_lines() {
-        let (pre, start) = profile_commands("module load python\n", "$HOME/.chemssh");
+        let (pre, start) =
+            profile_commands("module load python\n", "$HOME/.chemssh", BackendRuntime::Python);
         assert_eq!(pre, "module load python\ncd \"$HOME/.chemssh/app\"");
         assert_eq!(
             start,
             "unset PS1\n\"$HOME/.chemssh/.venv/bin/chemssh\" --config \"$HOME/.chemssh/config.yaml\""
         );
-        let (pre_again, _) = profile_commands(&pre, "$HOME/.chemssh");
+        let (pre_rust, start_rust) =
+            profile_commands("module load python\n", "$HOME/.chemssh", BackendRuntime::Rust);
+        assert_eq!(pre_rust, "module load python\ncd \"$HOME/.chemssh/app\"");
+        assert_eq!(
+            start_rust,
+            "unset PS1\n\"$HOME/.chemssh/app/chemssh\" --config \"$HOME/.chemssh/config.yaml\""
+        );
+        let (pre_again, _) = profile_commands(&pre, "$HOME/.chemssh", BackendRuntime::Python);
         assert_eq!(pre_again, pre);
         let (replaced, _) = profile_commands(
             "module load python\ncd /home/user/apps/chemssh-old\n",
             "$HOME/.chemssh",
+            BackendRuntime::Rust,
         );
         assert_eq!(replaced, "module load python\ncd \"$HOME/.chemssh/app\"");
-        let (only_old_cd, _) =
-            profile_commands("cd /home/user/apps/chemssh-old", "$HOME/.chemssh");
+        let (only_old_cd, _) = profile_commands(
+            "cd /home/user/apps/chemssh-old",
+            "$HOME/.chemssh",
+            BackendRuntime::Python,
+        );
         assert_eq!(only_old_cd, "cd \"$HOME/.chemssh/app\"");
-        let (empty, _) = profile_commands("", "$HOME/x");
+        let (empty, _) = profile_commands("", "$HOME/x", BackendRuntime::Python);
         assert_eq!(empty, "cd \"$HOME/x/app\"");
     }
 

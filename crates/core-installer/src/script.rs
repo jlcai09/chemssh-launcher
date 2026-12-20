@@ -1,6 +1,6 @@
 use core_config::EnvPair;
 
-use crate::manifest::{Action, ArchiveFile, Manifest};
+use crate::manifest::{Action, ArchiveFile, BackendRuntime, Manifest};
 use crate::options::{InstallDir, InstallerOptions};
 
 /// Exit status of the install script when no download source worked.
@@ -45,10 +45,27 @@ if [ -x "$CS_DIR/.venv/bin/python" ] \
 else
   echo "VENV_OK=0"
 fi
+APP_RUNTIME=""
 APP_VER=""
-if [ -f "$CS_DIR/app/backend/app/__init__.py" ]; then
+if [ -f "$CS_DIR/app/chemssh" ]; then
+  APP_RUNTIME="rust"
+  if [ -x "$CS_DIR/app/chemssh" ]; then
+    RUST_VER_LINE=$("$CS_DIR/app/chemssh" --version 2>/dev/null | head -n 1 || true)
+    APP_VER=$(printf '%s' "$RUST_VER_LINE" | awk '{{print $NF}}')
+  fi
+  if [ -n "$APP_VER" ]; then
+    echo "RUST_OK=1"
+  else
+    echo "RUST_OK=0"
+  fi
+else
+  echo "RUST_OK=0"
+fi
+if [ -z "$APP_RUNTIME" ] && [ -f "$CS_DIR/app/backend/app/__init__.py" ]; then
+  APP_RUNTIME="python"
   APP_VER=$(sed -n 's/^[[:space:]]*__version__[[:space:]]*=[[:space:]]*["'\'']\([^"'\'']*\)["'\''].*/\1/p' "$CS_DIR/app/backend/app/__init__.py" 2>/dev/null | head -n 1)
 fi
+echo "APP_RUNTIME=$APP_RUNTIME"
 echo "APP_VERSION=$APP_VER"
 echo "__RECORD__"
 cat "$CS_DIR/install.json" 2>/dev/null
@@ -73,6 +90,7 @@ pub fn build_install_script(p: &ScriptParams<'_>) -> String {
     out.push_str(&format!("CS_ACTION={}\n", shell_quote(p.action.script_name())));
     out.push_str(&format!("CS_VERSION={}\n", shell_quote(&p.manifest.version)));
     out.push_str(&format!("CS_TAG={}\n", shell_quote(&p.manifest.tag)));
+    out.push_str(&format!("CS_RUNTIME={}\n", shell_quote(p.manifest.runtime.as_str())));
     out.push_str(&format!("CS_FILE={}\n", shell_quote(&p.archive.name)));
     out.push_str(&format!("CS_SHA={}\n", shell_quote(&p.archive.sha256.to_ascii_lowercase())));
     out.push_str(&format!(
@@ -84,10 +102,20 @@ pub fn build_install_script(p: &ScriptParams<'_>) -> String {
     out.push_str(&format!("CS_UPLOADED={}\n", shell_quote(p.uploaded.unwrap_or(""))));
     out.push_str(&format!("CS_URLS={}\n", shell_quote(&p.urls.join("\n"))));
     out.push_str(&format!("CS_EXIT_DOWNLOAD={EXIT_DOWNLOAD_FAILED}\n"));
-    out.push_str(INSTALL_BODY);
-    out.push_str(CONFIG_MERGE_SHELL_HEAD);
-    out.push_str(CONFIG_MERGE_PY);
-    out.push_str(CONFIG_MERGE_SHELL_TAIL);
+    match p.manifest.runtime {
+        BackendRuntime::Rust => {
+            out.push_str(RUST_INSTALL_BODY);
+            out.push_str(RUST_CONFIG_MERGE_SHELL_HEAD);
+            out.push_str(CONFIG_MERGE_PY);
+            out.push_str(RUST_CONFIG_MERGE_SHELL_TAIL);
+        }
+        BackendRuntime::Python => {
+            out.push_str(INSTALL_BODY);
+            out.push_str(CONFIG_MERGE_SHELL_HEAD);
+            out.push_str(CONFIG_MERGE_PY);
+            out.push_str(CONFIG_MERGE_SHELL_TAIL);
+        }
+    }
     out
 }
 
@@ -256,10 +284,173 @@ fi
 VER=$(cd "$APP" && "$VPY" -c 'import backend.app as a; print(a.__version__)')
 [ "$VER" = "$CS_VERSION" ] || die "installed version $VER does not match $CS_VERSION"
 
-printf '{"version":"%s","tag":"%s","deps_fingerprint":"%s","installed_at":"%s"}\n' \
-  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
+printf '{"version":"%s","tag":"%s","runtime":"%s","deps_fingerprint":"%s","installed_at":"%s"}\n' \
+  "$CS_VERSION" "$CS_TAG" "$CS_RUNTIME" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
 mv "$CS_DIR/install.json.tmp" "$CS_DIR/install.json"
 say "ChemSSH $CS_VERSION is ready"
+"#;
+
+const RUST_INSTALL_BODY: &str = r#"
+say() { printf '[installer] %s\n' "$*"; }
+die() { printf '[installer] ERROR: %s\n' "$*" >&2; exit 1; }
+
+APP="$CS_DIR/app"
+STAGE="$CS_DIR/.staging"
+BK="$CS_DIR/.backup"
+UPLOAD_DIR="$CS_DIR/.upload"
+SWAPPED=0
+
+restore_app() {
+  if [ "$SWAPPED" = 1 ] && [ -d "$BK" ]; then
+    say "restoring previous files"
+    for f in "$BK"/* "$BK"/.[!.]*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      n=$(basename "$f")
+      if [ "$n" = "plugins" ] && [ -d "$f" ]; then
+        mkdir -p "$APP/plugins"
+        for pf in "$f"/* "$f"/.[!.]*; do
+          [ -e "$pf" ] || [ -L "$pf" ] || continue
+          pn=$(basename "$pf")
+          rm -rf "$APP/plugins/$pn"
+          mv "$pf" "$APP/plugins/$pn"
+        done
+      else
+        rm -rf "$APP/$n"
+        mv "$f" "$APP/$n"
+      fi
+    done
+  fi
+}
+
+cleanup() {
+  rc=$?
+  set +e
+  if [ "$rc" -ne 0 ]; then
+    restore_app
+  fi
+  rm -rf "$BK" "$STAGE" "$UPLOAD_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+command -v tar >/dev/null 2>&1 || die "tar is required on the server"
+mkdir -p "$CS_DIR"
+
+rm -rf "$STAGE" "$BK"
+mkdir -p "$STAGE" "$BK"
+ARCHIVE="$STAGE/$CS_FILE"
+
+if [ -n "$CS_UPLOADED" ]; then
+  [ -f "$CS_UPLOADED" ] || die "uploaded archive is missing"
+  say "using uploaded archive"
+  cp "$CS_UPLOADED" "$ARCHIVE"
+else
+  ok=0
+  for url in $CS_URLS; do
+    say "downloading $url"
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --connect-timeout 10 --max-time 600 -o "$ARCHIVE" "$url"; then ok=1; fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q --timeout=15 -O "$ARCHIVE" "$url"; then ok=1; fi
+    else
+      die "curl or wget is required on the server"
+    fi
+    if [ "$ok" = 1 ]; then break; fi
+    say "download failed, trying next source"
+  done
+  if [ "$ok" != 1 ]; then
+    printf '[installer] all download sources failed\n' >&2
+    exit "$CS_EXIT_DOWNLOAD"
+  fi
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  GOT=$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')
+elif command -v openssl >/dev/null 2>&1; then
+  GOT=$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')
+else
+  die "no sha256 tool (sha256sum, shasum or openssl) available"
+fi
+GOT=$(printf '%s' "$GOT" | tr 'A-F' 'a-f')
+[ "$GOT" = "$CS_SHA" ] || die "sha256 mismatch for $CS_FILE; refusing to install"
+say "checksum verified"
+
+tar -xzf "$ARCHIVE" -C "$STAGE"
+NEW="$STAGE/chemssh-$CS_VERSION"
+[ -f "$NEW/chemssh" ] || die "unexpected Rust archive layout (missing chemssh binary)"
+chmod +x "$NEW/chemssh"
+VER_LINE=$("$NEW/chemssh" --version 2>/dev/null | head -n 1 || true)
+BIN_VER=$(printf '%s' "$VER_LINE" | awk '{print $NF}')
+[ -n "$BIN_VER" ] || die "downloaded chemssh binary cannot run on this server (check CPU architecture or glibc)"
+[ "$BIN_VER" = "$CS_VERSION" ] || die "archive binary version $BIN_VER does not match $CS_VERSION"
+
+say "replacing application files (Rust binary)"
+mkdir -p "$APP"
+SWAPPED=1
+for item in chemssh frontend docs README.md README.zh-CN.md LICENSE; do
+  [ -e "$NEW/$item" ] || continue
+  if [ -e "$APP/$item" ]; then mv "$APP/$item" "$BK/$item"; fi
+  mv "$NEW/$item" "$APP/$item"
+done
+if [ -d "$NEW/plugins" ]; then
+  mkdir -p "$APP/plugins" "$BK/plugins"
+  for pentry in "$NEW/plugins"/*; do
+    [ -e "$pentry" ] || continue
+    pname=$(basename "$pentry")
+    if [ -e "$APP/plugins/$pname" ]; then
+      mv "$APP/plugins/$pname" "$BK/plugins/$pname"
+    fi
+    mv "$pentry" "$APP/plugins/$pname"
+    if [ -f "$BK/plugins/$pname/.chemssh-plugin-state.json" ] && [ -d "$APP/plugins/$pname" ]; then
+      cp "$BK/plugins/$pname/.chemssh-plugin-state.json" "$APP/plugins/$pname/.chemssh-plugin-state.json"
+    fi
+  done
+fi
+CREATED_CONFIG=0
+if [ ! -f "$CS_DIR/config.yaml" ] && [ -f "$NEW/config.yaml" ]; then
+  cp "$NEW/config.yaml" "$CS_DIR/config.yaml"
+  CREATED_CONFIG=1
+  say "created default config.yaml"
+fi
+"#;
+
+const RUST_CONFIG_MERGE_SHELL_HEAD: &str = r#"
+MERGE_PY=""
+for cand in "$CS_DIR/.venv/bin/python" python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+    if "$cand" -c 'import yaml' >/dev/null 2>&1; then
+      MERGE_PY="$cand"
+      break
+    fi
+  fi
+done
+if [ "$CREATED_CONFIG" != 1 ] && [ -f "$CS_DIR/config.yaml" ] && [ -f "$NEW/config.yaml" ]; then
+  if [ -n "$MERGE_PY" ]; then
+    ADDED=$("$MERGE_PY" - "$CS_DIR/config.yaml" "$NEW/config.yaml" <<'__CHEMSSH_MERGE_PY__'
+"#;
+
+const RUST_CONFIG_MERGE_SHELL_TAIL: &str = r#"__CHEMSSH_MERGE_PY__
+    ) || {
+      ADDED=""
+      say "config.yaml smart merge skipped; keeping existing config"
+    }
+    if [ -n "$ADDED" ]; then
+      say "config.yaml: added new defaults: $ADDED"
+    fi
+  else
+    say "config.yaml smart merge skipped (python with PyYAML unavailable); keeping existing config"
+  fi
+fi
+
+VER=$("$APP/chemssh" --version 2>/dev/null | head -n 1 | awk '{print $NF}')
+[ "$VER" = "$CS_VERSION" ] || die "installed version $VER does not match $CS_VERSION"
+
+printf '{"version":"%s","tag":"%s","runtime":"rust","deps_fingerprint":"%s","installed_at":"%s"}\n' \
+  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
+mv "$CS_DIR/install.json.tmp" "$CS_DIR/install.json"
+say "ChemSSH $CS_VERSION (Rust) is ready"
 "#;
 
 const INSTALL_BODY: &str = r#"
@@ -279,12 +470,12 @@ restore_app() {
   if [ "$SWAPPED" = 1 ] && [ -d "$BK" ]; then
     say "restoring previous files"
     for f in "$BK"/* "$BK"/.[!.]*; do
-      [ -e "$f" ] || continue
+      [ -e "$f" ] || [ -L "$f" ] || continue
       n=$(basename "$f")
       if [ "$n" = "plugins" ] && [ -d "$f" ]; then
         mkdir -p "$APP/plugins"
         for pf in "$f"/* "$f"/.[!.]*; do
-          [ -e "$pf" ] || continue
+          [ -e "$pf" ] || [ -L "$pf" ] || continue
           pn=$(basename "$pf")
           rm -rf "$APP/plugins/$pn"
           mv "$pf" "$APP/plugins/$pn"
@@ -423,6 +614,9 @@ fi
 say "replacing application files"
 mkdir -p "$APP"
 SWAPPED=1
+if [ -e "$APP/chemssh" ] || [ -L "$APP/chemssh" ]; then
+  mv "$APP/chemssh" "$BK/chemssh"
+fi
 for item in backend frontend docs pyproject.toml README.md README.zh-CN.md constraints-oldlinux.txt LICENSE; do
   [ -e "$NEW/$item" ] || continue
   if [ -e "$APP/$item" ]; then mv "$APP/$item" "$BK/$item"; fi
@@ -543,8 +737,20 @@ mod tests {
         let m = Manifest {
             version: "0.3.11".into(),
             tag: "v0.3.11".into(),
+            runtime: BackendRuntime::Python,
             deps_fingerprint: "a".repeat(64),
             files: vec![ArchiveFile { name: "chemssh-0.3.11.tar.gz".into(), sha256: "b".repeat(64) }],
+        };
+        (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
+    }
+
+    fn rust_fixture() -> (Manifest, InstallerOptions, InstallDir) {
+        let m = Manifest {
+            version: "0.4.0".into(),
+            tag: "v0.4.0".into(),
+            runtime: BackendRuntime::Rust,
+            deps_fingerprint: "rust-binary".into(),
+            files: vec![ArchiveFile { name: "chemssh-0.4.0.tar.gz".into(), sha256: "b".repeat(64) }],
         };
         (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
     }
@@ -646,9 +852,83 @@ mod tests {
         let d = InstallDir::parse("~/.chemssh").unwrap();
         let s = build_probe_script(&d);
         assert!(s.contains("$CS_DIR/install.json"));
+        assert!(s.contains("$CS_DIR/app/chemssh"));
+        assert!(s.contains("RUST_OK="));
+        assert!(s.contains("APP_RUNTIME="));
         assert!(s.contains("sys.version_info >= (3, 10)"));
         assert!(s.contains("-m pip --version"));
         assert!(s.contains("__RECORD__") && s.contains("__END__"));
+    }
+
+    #[test]
+    fn rust_install_script_is_valid_posix_and_skips_python_venv() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let (m, o, d) = rust_fixture();
+        let urls = vec!["https://example.com/chemssh-0.4.0.tar.gz".to_string()];
+        let env = vec![EnvPair { key: "http_proxy", value: "http://127.0.0.1:40000".into() }];
+        let s = build_install_script(&ScriptParams {
+            dir: &d,
+            action: Action::UpdateFull,
+            manifest: &m,
+            archive: m.archive().unwrap(),
+            urls: &urls,
+            uploaded: None,
+            options: &o,
+            pre_start: "",
+            proxy_env: &env,
+        });
+        let set_e = s.find("set -e\n").unwrap();
+        let proxy = s.find("export http_proxy='http://127.0.0.1:40000'").unwrap();
+        let body = s.find("CS_DIR=").unwrap();
+        assert!(set_e < proxy && proxy < body);
+        assert!(s.contains("CS_RUNTIME='rust'"));
+        assert!(s.contains("\"$NEW/chemssh\" --version"));
+        assert!(s.contains("\"runtime\":\"rust\""));
+        assert!(!s.contains("pip install"));
+        assert!(!s.contains("flashtraj"));
+        assert!(!s.contains("backend/app/__init__.py"));
+        if let Ok(mut child) = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(s.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    #[test]
+    fn python_install_moves_rust_binary_into_backup_for_clean_switch() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let s = script(Action::UpdateFull, "", &[]);
+        assert!(s.contains("if [ -e \"$APP/chemssh\" ] || [ -L \"$APP/chemssh\" ]; then"));
+        assert!(s.contains("mv \"$APP/chemssh\" \"$BK/chemssh\""));
+        assert!(s.contains("[ -e \"$f\" ] || [ -L \"$f\" ] || continue"));
+        assert!(s.contains("[ -e \"$pf\" ] || [ -L \"$pf\" ] || continue"));
+        assert!(s.contains("CS_RUNTIME='python'"));
+        assert!(s.contains("\"runtime\":\"%s\""));
+        assert!(s.contains("\"$CS_RUNTIME\""));
+        if let Ok(mut child) = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(s.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     fn python_with_yaml() -> Option<&'static str> {
