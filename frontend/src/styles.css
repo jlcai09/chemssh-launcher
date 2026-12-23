@@ -1139,7 +1139,8 @@ p,
 .file-list-body {
   min-height: 0;
   overflow: auto;
-  padding: 4px 8px;
+  overflow-anchor: none;
+  padding: 0 8px 4px;
   scrollbar-width: none;
   background: rgba(247, 250, 252, 0.48);
 }

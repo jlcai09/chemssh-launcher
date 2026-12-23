@@ -126,6 +126,8 @@ interface InstallerCheck {
   action: 'install' | 'repair' | 'update_fast' | 'update_full' | 'up_to_date' | 'ahead'
   deps_changed: boolean
   runtime_switch?: boolean
+  installed_dependencies?: Record<string, string>
+  latest_dependencies?: Record<string, string>
   venv_ok: boolean
   rust_ok?: boolean
 }
@@ -193,6 +195,21 @@ const primaryLabel = computed(() => {
   return t('launcher.installerInstall')
 })
 
+function formatChangedDeps(
+  installed?: Record<string, string>,
+  latest?: Record<string, string>
+): string {
+  if (!latest) return ''
+  const parts: string[] = []
+  for (const [name, target] of Object.entries(latest)) {
+    const current = installed?.[name]
+    if (current !== target) {
+      parts.push(`${name}: ${current || '-'} \u2192 ${target}`)
+    }
+  }
+  return parts.join(', ')
+}
+
 const summary = computed(() => {
   const s = status.value
   if (!s) return ''
@@ -209,6 +226,12 @@ const summary = computed(() => {
           isRustTarget ? 'launcher.installerSwitchToRust' : 'launcher.installerSwitchToPython',
           params
         )
+      }
+      if (isRustTarget) {
+        const deps = formatChangedDeps(s.installed_dependencies, s.latest_dependencies)
+        return deps
+          ? t('launcher.installerUpdateFullRust', { ...params, deps })
+          : t('launcher.installerUpdateFastRust', params)
       }
       return t('launcher.installerUpdateFull', params)
     case 'repair':

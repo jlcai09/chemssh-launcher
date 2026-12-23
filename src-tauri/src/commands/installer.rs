@@ -5,7 +5,7 @@
 //! script output into a per-profile job log, and falls back to "download locally and upload
 //! over SFTP" when the server cannot reach GitHub.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -159,6 +159,10 @@ pub struct InstallerCheck {
     pub deps_changed: bool,
     /// True when the planned update switches between legacy Python and Rust runtimes.
     pub runtime_switch: bool,
+    #[serde(default)]
+    pub installed_dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub latest_dependencies: BTreeMap<String, String>,
     pub venv_ok: bool,
     pub rust_ok: bool,
 }
@@ -421,6 +425,13 @@ impl Prepared {
             action: self.action,
             deps_changed: self.action == Action::UpdateFull,
             runtime_switch,
+            installed_dependencies: self
+                .probe
+                .record
+                .as_ref()
+                .map(|r| r.dependencies.clone())
+                .unwrap_or_default(),
+            latest_dependencies: self.manifest.dependencies.clone(),
             venv_ok: self.probe.venv_ok,
             rust_ok: self.probe.rust_ok,
         }

@@ -97,6 +97,8 @@ pub fn build_install_script(p: &ScriptParams<'_>) -> String {
         "CS_FPRINT={}\n",
         shell_quote(&p.manifest.deps_fingerprint.to_ascii_lowercase())
     ));
+    let deps_json = serde_json::to_string(&p.manifest.dependencies).unwrap_or_else(|_| "{}".into());
+    out.push_str(&format!("CS_DEPS_JSON={}\n", shell_quote(&deps_json)));
     out.push_str(&format!("CS_PYTHON={}\n", shell_quote(p.options.python())));
     out.push_str(&format!("CS_PIP_INDEX={}\n", shell_quote(p.options.pip_index())));
     out.push_str(&format!("CS_UPLOADED={}\n", shell_quote(p.uploaded.unwrap_or(""))));
@@ -447,8 +449,10 @@ fi
 VER=$("$APP/chemssh" --version 2>/dev/null | head -n 1 | awk '{print $NF}')
 [ "$VER" = "$CS_VERSION" ] || die "installed version $VER does not match $CS_VERSION"
 
-printf '{"version":"%s","tag":"%s","runtime":"rust","deps_fingerprint":"%s","installed_at":"%s"}\n' \
-  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
+DEPS_JSON="$CS_DEPS_JSON"
+[ -n "$DEPS_JSON" ] || DEPS_JSON='{}'
+printf '{"version":"%s","tag":"%s","runtime":"rust","deps_fingerprint":"%s","dependencies":%s,"installed_at":"%s"}\n' \
+  "$CS_VERSION" "$CS_TAG" "$CS_FPRINT" "$DEPS_JSON" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CS_DIR/install.json.tmp"
 mv "$CS_DIR/install.json.tmp" "$CS_DIR/install.json"
 say "ChemSSH $CS_VERSION (Rust) is ready"
 "#;
@@ -739,6 +743,7 @@ mod tests {
             tag: "v0.3.11".into(),
             runtime: BackendRuntime::Python,
             deps_fingerprint: "a".repeat(64),
+            dependencies: std::collections::BTreeMap::new(),
             files: vec![ArchiveFile { name: "chemssh-0.3.11.tar.gz".into(), sha256: "b".repeat(64) }],
         };
         (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
@@ -750,6 +755,7 @@ mod tests {
             tag: "v0.4.0".into(),
             runtime: BackendRuntime::Rust,
             deps_fingerprint: "rust-binary".into(),
+            dependencies: std::collections::BTreeMap::from([("strucio".into(), "0.1.1".into())]),
             files: vec![ArchiveFile { name: "chemssh-0.4.0.tar.gz".into(), sha256: "b".repeat(64) }],
         };
         (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
@@ -845,6 +851,25 @@ mod tests {
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    #[test]
+    fn rust_install_script_persists_dependencies_in_install_json() {
+        let (m, o, d) = rust_fixture();
+        let urls = vec!["https://example.com/chemssh-0.4.0.tar.gz".to_string()];
+        let s = build_install_script(&ScriptParams {
+            dir: &d,
+            action: Action::UpdateFull,
+            manifest: &m,
+            archive: m.archive().unwrap(),
+            urls: &urls,
+            uploaded: None,
+            options: &o,
+            pre_start: "",
+            proxy_env: &[],
+        });
+        assert!(s.contains(r#"CS_DEPS_JSON='{"strucio":"0.1.1"}'"#), "{s}");
+        assert!(s.contains(r#""dependencies":%s"#), "{s}");
     }
 
     #[test]

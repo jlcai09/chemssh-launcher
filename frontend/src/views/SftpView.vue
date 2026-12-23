@@ -140,16 +140,17 @@
                 {{ crumb.label }}
               </button>
             </template>
-            <button
-              type="button"
-              class="sftp-breadcrumb-edit"
-              :title="t('sftp.editPath')"
-              :aria-label="t('sftp.editPath')"
-              @click.stop="beginPathEdit(paneName)"
-            >
-              <el-icon><Edit /></el-icon>
-            </button>
           </div>
+          <button
+            type="button"
+            class="sftp-breadcrumb-edit"
+            :title="t('sftp.editPath')"
+            :aria-label="t('sftp.editPath')"
+            @mousedown.prevent
+            @click.stop="beginPathEdit(paneName)"
+          >
+            <el-icon><Edit /></el-icon>
+          </button>
           <div class="sftp-filter-wrap">
             <el-icon class="sftp-filter-icon"><Search /></el-icon>
             <input
@@ -768,6 +769,14 @@ import {
   type UploadEntry
 } from '../uploadEntries'
 import { trimPathInput } from '../pathInput'
+import {
+  FILE_ROW_SLOT_HEIGHT,
+  VIRTUAL_ROW_OVERSCAN,
+  computeRowMetricsUpdate,
+  computeScrollIntoViewTop,
+  computeSpacerHeights,
+  computeVirtualRange
+} from '../sftpVirtualScroll'
 import { locale, t } from '../i18n'
 import { appEvents } from '../appEvents'
 import { getTauriTransferProgress, isTauriRuntime, pickTauriDownloadTargets, tauriFileIconURL, uploadFormViaTauri } from '../tauriBridge'
@@ -1004,8 +1013,6 @@ const MAX_TIME_COLUMN_WIDTH = 260
 const FILE_ICON_COLUMN_WIDTH = 34
 const FILE_COLUMN_RESIZER_WIDTH = 10
 const FLOATING_SCROLLBAR_MIN_THUMB = 36
-const FILE_ROW_SLOT_HEIGHT = 40
-const VIRTUAL_ROW_OVERSCAN = 10
 const TRANSFER_CONTROL_TIMEOUT_MS = 8000
 const UPLOAD_CONCURRENCY = 3
 const DIRECTORY_HISTORY_LIMIT = 20
@@ -1362,7 +1369,10 @@ function locateTab(tabID: string): { pane: PaneName; tab: FileTab } | null {
 function activateTab(paneName: PaneName, tabID: string) {
   clearPaneGestures(paneName)
   panes[paneName].active = tabID
-  nextTick(() => updateVirtualMetrics(paneName))
+  nextTick(() => {
+    measureRowMetrics(paneName)
+    updateVirtualMetrics(paneName)
+  })
 }
 
 function setFocusedPane(paneName: PaneName) {
@@ -2067,44 +2077,49 @@ function parentSlotHeight(paneName: PaneName) {
 function measureRowMetrics(paneName: PaneName) {
   const pane = panes[paneName]
   const body = pane.bodyRef
-  if (!body) return
+  if (!body || body.clientHeight <= 0) return
+
   const rows = body.querySelectorAll<HTMLElement>('.file-row:not(.file-parent-row)')
   const first = rows[0]
-  if (!first) return
-  const rowStyle = getComputedStyle(first)
-  const rowGap = Math.max(parseFloat(rowStyle.marginTop) || 0, parseFloat(rowStyle.marginBottom) || 0)
-  let rowSlot = first.getBoundingClientRect().height + rowGap
-  if (rows.length > 1) {
-    const measured = rows[1].getBoundingClientRect().top - first.getBoundingClientRect().top
-    if (measured > 0) rowSlot = measured
-  }
-  let parentSlot = 0
+  const rowStyle = first ? getComputedStyle(first) : null
+  const firstRowHeight = first ? first.getBoundingClientRect().height : 0
+  const firstRowMarginTop = rowStyle ? parseFloat(rowStyle.marginTop) || 0 : 0
+  const firstRowMarginBottom = rowStyle ? parseFloat(rowStyle.marginBottom) || 0 : 0
+  const measuredRowStep = first && rows.length > 1
+    ? rows[1].getBoundingClientRect().top - first.getBoundingClientRect().top
+    : 0
+
   const parent = body.querySelector<HTMLElement>('.file-parent-row')
-  if (parent) {
-    const parentStyle = getComputedStyle(parent)
-    const parentGap = Math.max(parseFloat(parentStyle.marginBottom) || 0, parseFloat(rowStyle.marginTop) || 0)
-    parentSlot = (parseFloat(parentStyle.marginTop) || 0) + parent.getBoundingClientRect().height + parentGap
-  }
-  if (pane.rowSlotHeight !== rowSlot) pane.rowSlotHeight = rowSlot
-  if (pane.parentRowSlotHeight !== parentSlot) pane.parentRowSlotHeight = parentSlot
+  const parentStyle = parent ? getComputedStyle(parent) : null
+  const next = computeRowMetricsUpdate(
+    { rowSlotHeight: pane.rowSlotHeight, parentRowSlotHeight: pane.parentRowSlotHeight },
+    {
+      bodyClientHeight: body.clientHeight,
+      firstRowHeight,
+      firstRowMarginTop,
+      firstRowMarginBottom,
+      measuredRowStep,
+      hasParentRow: Boolean(parent),
+      parentHeight: parent ? parent.getBoundingClientRect().height : 0,
+      parentMarginTop: parentStyle ? parseFloat(parentStyle.marginTop) || 0 : 0,
+      parentMarginBottom: parentStyle ? parseFloat(parentStyle.marginBottom) || 0 : 0,
+      hasOrdinaryRow: Boolean(first)
+    }
+  )
+  if (pane.rowSlotHeight !== next.rowSlotHeight) pane.rowSlotHeight = next.rowSlotHeight
+  if (pane.parentRowSlotHeight !== next.parentRowSlotHeight) pane.parentRowSlotHeight = next.parentRowSlotHeight
 }
 
 function virtualRange(paneName: PaneName) {
-  const count = visibleEntries(paneName).length
-  if (count === 0) return { start: 0, end: 0 }
-
   const pane = panes[paneName]
-  const slotHeight = pane.rowSlotHeight
-  const viewportHeight = pane.bodyViewportHeight || pane.bodyRef?.clientHeight || 0
-  const itemScrollTop = Math.max(0, pane.bodyScrollTop - parentSlotHeight(paneName))
-  const visibleSlots = Math.max(1, Math.ceil(viewportHeight / slotHeight))
-  const firstVisible = clamp(Math.floor(itemScrollTop / slotHeight), 0, Math.max(0, count - 1))
-  const lastVisible = Math.min(count, firstVisible + visibleSlots)
-
-  return {
-    start: clamp(firstVisible - VIRTUAL_ROW_OVERSCAN, 0, count),
-    end: clamp(lastVisible + VIRTUAL_ROW_OVERSCAN, 0, count)
-  }
+  return computeVirtualRange({
+    count: visibleEntries(paneName).length,
+    rowSlotHeight: pane.rowSlotHeight,
+    parentSlotHeight: parentSlotHeight(paneName),
+    scrollTop: pane.bodyScrollTop,
+    viewportHeight: pane.bodyViewportHeight || pane.bodyRef?.clientHeight || 0,
+    overscan: VIRTUAL_ROW_OVERSCAN
+  })
 }
 
 function virtualRows(paneName: PaneName): VirtualFileRow[] {
@@ -2117,12 +2132,15 @@ function virtualRows(paneName: PaneName): VirtualFileRow[] {
 }
 
 function topSpacerHeight(paneName: PaneName) {
-  return virtualRange(paneName).start * panes[paneName].rowSlotHeight
+  const count = visibleEntries(paneName).length
+  const range = virtualRange(paneName)
+  return computeSpacerHeights(count, range, panes[paneName].rowSlotHeight).top
 }
 
 function bottomSpacerHeight(paneName: PaneName) {
+  const count = visibleEntries(paneName).length
   const range = virtualRange(paneName)
-  return Math.max(0, (visibleEntries(paneName).length - range.end) * panes[paneName].rowSlotHeight)
+  return computeSpacerHeights(count, range, panes[paneName].rowSlotHeight).bottom
 }
 
 function sortEntries(paneName: PaneName, entries: FileEntry[]) {
@@ -2700,6 +2718,7 @@ async function closeTab(paneName: PaneName, tabID: string) {
   closeTabContextMenu()
   if (tab.kind === 'remote' && tab.session) disconnectAfterDownloads(tab.session)
   await nextTick()
+  measureRowMetrics(paneName)
   updateVirtualMetrics(paneName)
 }
 
@@ -2872,8 +2891,12 @@ async function moveTab(
   }
   finishTabDrag()
   await nextTick()
+  measureRowMetrics(targetPane)
   updateVirtualMetrics(targetPane)
-  if (sourcePane !== targetPane) updateVirtualMetrics(sourcePane)
+  if (sourcePane !== targetPane) {
+    measureRowMetrics(sourcePane)
+    updateVirtualMetrics(sourcePane)
+  }
 }
 
 function finishTabDrag() {
@@ -2930,11 +2953,17 @@ async function loadTab(
   const sequence = (tabLoadSequence.get(tab) ?? 0) + 1
   tabLoadSequence.set(tab, sequence)
   const isLatest = () => !viewDisposed && tabLoadSequence.get(tab) === sequence && locateTab(tab.id)?.tab === tab
+  const activePaneForTab = (): PaneName | null => {
+    const located = locateTab(tab.id)
+    if (!located || located.tab !== tab) return null
+    return activeTab(located.pane) === tab ? located.pane : null
+  }
   const previousPath = tab.loadedPath || tab.path
   tab.loading = true
   tab.selected = []
   tab.anchorPath = ''
-  panes[paneName].focusedPath = ''
+  const initialActivePane = activePaneForTab()
+  if (initialActivePane) panes[initialActivePane].focusedPath = ''
   try {
     const resolvedPath = await resolveTabPath(tab, tab.path)
     if (!isLatest()) return
@@ -2942,12 +2971,15 @@ async function loadTab(
     // 进入新目录时立刻清空旧列表，避免加载期间仍显示上一级内容；
     // 同一路径的刷新保留旧行，防止新建/删除后闪烁。
     if (resolvedPath !== tab.loadedPath) {
-      paneFilters[paneName] = ''
+      const targetPane = activePaneForTab()
+      if (targetPane) paneFilters[targetPane] = ''
       tab.entries = rawFileEntries([])
-      const body = panes[paneName].bodyRef
-      if (body) {
-        body.scrollTop = 0
-        panes[paneName].bodyScrollTop = 0
+      if (targetPane) {
+        const body = panes[targetPane].bodyRef
+        if (body) {
+          body.scrollTop = 0
+          panes[targetPane].bodyScrollTop = 0
+        }
       }
     }
     const data = tab.kind === 'local'
@@ -2993,10 +3025,14 @@ async function loadTab(
   } finally {
     if (isLatest()) {
       tab.loading = false
-      nextTick(() => {
-        measureRowMetrics(paneName)
-        updateVirtualMetrics(paneName)
-      })
+      const targetPane = activePaneForTab()
+      if (targetPane) {
+        nextTick(() => {
+          if (viewDisposed) return
+          measureRowMetrics(targetPane)
+          updateVirtualMetrics(targetPane)
+        })
+      }
     }
   }
 }
@@ -3178,15 +3214,15 @@ function scrollRowIntoView(paneName: PaneName, index: number) {
   const pane = panes[paneName]
   const body = pane.bodyRef
   if (!body) return
-  const sticky = parentSlotHeight(paneName)
-  const rowTop = sticky + index * pane.rowSlotHeight
-  const rowBottom = rowTop + pane.rowSlotHeight
-  const visibleTop = body.scrollTop + sticky
-  const visibleBottom = body.scrollTop + body.clientHeight
-  if (rowTop < visibleTop) {
-    body.scrollTop = Math.max(0, rowTop - sticky)
-  } else if (rowBottom > visibleBottom) {
-    body.scrollTop = rowBottom - body.clientHeight
+  const nextScrollTop = computeScrollIntoViewTop({
+    index,
+    rowSlotHeight: pane.rowSlotHeight,
+    parentSlotHeight: parentSlotHeight(paneName),
+    scrollTop: body.scrollTop,
+    viewportHeight: body.clientHeight
+  })
+  if (nextScrollTop !== null) {
+    body.scrollTop = nextScrollTop
   }
   updateVirtualMetrics(paneName)
 }
@@ -5652,7 +5688,10 @@ onMounted(async () => {
   const requestedPath = requestedParams.get('path') || ''
   if (typeof ResizeObserver !== 'undefined') {
     scrollResizeObserver = new ResizeObserver(() => {
-      paneNames.forEach(paneName => updateVirtualMetrics(paneName))
+      paneNames.forEach(paneName => {
+        measureRowMetrics(paneName)
+        updateVirtualMetrics(paneName)
+      })
       updateTransferScrollbars()
     })
     paneNames.forEach(paneName => {

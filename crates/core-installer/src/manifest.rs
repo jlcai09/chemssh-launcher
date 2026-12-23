@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -57,6 +59,10 @@ pub struct Manifest {
     /// may publish `"rust-binary"` or omit this field.
     #[serde(default)]
     pub deps_fingerprint: String,
+    /// Bundled dependency versions shipped inside a release (e.g. `{"strucio":"0.1.1"}`).
+    /// Used for Rust releases where dependencies are statically linked into the binary.
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
     pub files: Vec<ArchiveFile>,
 }
 
@@ -93,6 +99,13 @@ impl Manifest {
                 }
             }));
         }
+        for (dep, version) in &self.dependencies {
+            if !is_safe_token(dep) || !is_safe_token(version) {
+                return Err(ManifestError::Invalid(format!(
+                    "dependency entry contains unsupported characters: {dep}={version}"
+                )));
+            }
+        }
         for file in &self.files {
             if !is_safe_token(&file.name) || file.name.contains('/') {
                 return Err(ManifestError::Invalid(format!("unsafe file name: {}", file.name)));
@@ -106,6 +119,30 @@ impl Manifest {
 
     pub fn is_rust(&self) -> bool {
         self.runtime == BackendRuntime::Rust
+    }
+
+    /// Returns `(name, installed_version, latest_version)` for each dependency listed in this
+    /// manifest whose installed version is missing or differs from the manifest.
+    pub fn changed_dependencies(
+        &self,
+        record: Option<&InstallRecord>,
+    ) -> Vec<(String, Option<String>, String)> {
+        let installed = record.map(|r| &r.dependencies);
+        self.dependencies
+            .iter()
+            .filter_map(|(name, latest)| {
+                let current = installed.and_then(|deps| deps.get(name));
+                if current.map(String::as_str) != Some(latest.as_str()) {
+                    Some((name.clone(), current.cloned(), latest.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn dependencies_changed(&self, record: Option<&InstallRecord>) -> bool {
+        !self.changed_dependencies(record).is_empty()
     }
 
     /// The `.tar.gz` release archive.
@@ -128,6 +165,8 @@ pub struct InstallRecord {
     pub runtime: BackendRuntime,
     #[serde(default)]
     pub deps_fingerprint: String,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub installed_at: String,
 }
@@ -272,10 +311,22 @@ pub fn plan_probe(probe: &RemoteProbe, manifest: &Manifest, force_repair: bool) 
     }
     match version_cmp {
         std::cmp::Ordering::Less => Action::Ahead,
-        std::cmp::Ordering::Equal => Action::UpToDate,
+        std::cmp::Ordering::Equal => match manifest.runtime {
+            BackendRuntime::Rust if manifest.dependencies_changed(probe.record.as_ref()) => {
+                Action::UpdateFull
+            }
+            _ => Action::UpToDate,
+        },
         std::cmp::Ordering::Greater => match manifest.runtime {
-            // Compiled Rust releases are self-contained binaries with no Python virtualenv to rebuild.
-            BackendRuntime::Rust => Action::UpdateFast,
+            // Compiled Rust releases are self-contained binaries with no Python virtualenv to rebuild;
+            // still surface bundled dependency changes (e.g. `strucio`) as `UpdateFull`.
+            BackendRuntime::Rust => {
+                if manifest.dependencies_changed(probe.record.as_ref()) {
+                    Action::UpdateFull
+                } else {
+                    Action::UpdateFast
+                }
+            }
             BackendRuntime::Python => {
                 let record_fp = probe
                     .record
@@ -376,6 +427,7 @@ mod tests {
             tag: format!("v{version}"),
             runtime: BackendRuntime::Python,
             deps_fingerprint: fp.into(),
+            dependencies: BTreeMap::new(),
             files: vec![ArchiveFile {
                 name: format!("chemssh-{version}.tar.gz"),
                 sha256: FP_A.into(),
@@ -389,6 +441,7 @@ mod tests {
             tag: format!("v{version}"),
             runtime: BackendRuntime::Rust,
             deps_fingerprint: fp.into(),
+            dependencies: BTreeMap::new(),
             files: vec![ArchiveFile {
                 name: format!("chemssh-{version}.tar.gz"),
                 sha256: FP_A.into(),
@@ -599,5 +652,71 @@ mod tests {
         assert_eq!(after_py_switch.effective_runtime(), Some(BackendRuntime::Python));
         assert_eq!(after_py_switch.effective_version(), Some("0.4.0"));
         assert_eq!(plan_probe(&after_py_switch, &py_manifest_040, false), Action::UpToDate);
+    }
+
+    #[test]
+    fn validates_and_plans_rust_dependency_updates() {
+        let valid = format!(
+            r#"{{"version":"0.4.0","tag":"v0.4.0","runtime":"rust","deps_fingerprint":"rust-binary",
+            "dependencies":{{"strucio":"0.1.1"}},
+            "files":[{{"name":"chemssh-0.4.0.tar.gz","sha256":"{FP_A}"}}]}}"#
+        );
+        let m_040_strucio_011 = Manifest::parse(&valid).unwrap();
+        assert_eq!(
+            m_040_strucio_011.dependencies.get("strucio").map(String::as_str),
+            Some("0.1.1")
+        );
+
+        let bad_dep = format!(
+            r#"{{"version":"0.4.0","tag":"v0.4.0","runtime":"rust","deps_fingerprint":"rust-binary",
+            "dependencies":{{"strucio":"0.1.1;rm -rf /"}},
+            "files":[{{"name":"chemssh-0.4.0.tar.gz","sha256":"{FP_A}"}}]}}"#
+        );
+        assert!(Manifest::parse(&bad_dep).is_err());
+
+        // Legacy install.json without `dependencies` triggers UpdateFull against manifest declaring strucio.
+        let legacy_rust_040 = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=0\nRUST_OK=1\nAPP_RUNTIME=rust\nAPP_VERSION=0.4.0\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"rust\"}\n__END__\n",
+        );
+        assert_eq!(
+            plan_probe(&legacy_rust_040, &m_040_strucio_011, false),
+            Action::UpdateFull
+        );
+
+        // Matching recorded dependency is UpToDate.
+        let matched_rust_040 = RemoteProbe::parse(
+            "HOME_DIR=/home/user\nVENV_OK=0\nRUST_OK=1\nAPP_RUNTIME=rust\nAPP_VERSION=0.4.0\n__RECORD__\n{\"version\":\"0.4.0\",\"runtime\":\"rust\",\"dependencies\":{\"strucio\":\"0.1.1\"}}\n__END__\n",
+        );
+        assert_eq!(
+            plan_probe(&matched_rust_040, &m_040_strucio_011, false),
+            Action::UpToDate
+        );
+
+        // Newer version with unchanged deps is UpdateFast; with changed deps is UpdateFull.
+        let mut m_041_same_dep = rust_manifest("0.4.1", "rust-binary");
+        m_041_same_dep.dependencies.insert("strucio".into(), "0.1.1".into());
+        assert_eq!(
+            plan_probe(&matched_rust_040, &m_041_same_dep, false),
+            Action::UpdateFast
+        );
+        let mut m_041_new_dep = rust_manifest("0.4.1", "rust-binary");
+        m_041_new_dep.dependencies.insert("strucio".into(), "0.1.2".into());
+        assert_eq!(
+            plan_probe(&matched_rust_040, &m_041_new_dep, false),
+            Action::UpdateFull
+        );
+
+        // Older manifest without `dependencies` stays UpToDate (no spurious reinstall).
+        let legacy_manifest_040 = rust_manifest("0.4.0", "rust-binary");
+        assert_eq!(
+            plan_probe(&matched_rust_040, &legacy_manifest_040, false),
+            Action::UpToDate
+        );
+
+        // Newer installed version remains Ahead even when dependency differs.
+        assert_eq!(
+            plan_probe(&matched_rust_040, &rust_manifest("0.3.9", "rust-binary"), false),
+            Action::Ahead
+        );
     }
 }
