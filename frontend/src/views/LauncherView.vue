@@ -293,7 +293,7 @@
             <div class="editor-actions">
               <span v-if="isDirty" class="dirty-label">{{ t('launcher.unsavedChanges') }}</span>
               <el-button :icon="Delete" type="danger" :disabled="!current.id" @click="deleteProfile">{{ t('launcher.actions.delete') }}</el-button>
-              <el-button :icon="Check" type="primary" native-type="submit" form="profile-editor-form">{{ t('launcher.actions.save') }}</el-button>
+              <el-button :icon="Check" type="primary" :loading="savingProfile" :disabled="savingProfile" @click="saveProfile">{{ t('launcher.actions.save') }}</el-button>
             </div>
           </section>
         </div>
@@ -641,6 +641,7 @@ const securityTokenInput = ref('')
 const passwordAction = ref<'keep' | 'replace' | 'clear'>('keep')
 const passphraseAction = ref<'keep' | 'replace' | 'clear'>('keep')
 const securityTokenAction = ref<'keep' | 'replace' | 'clear'>('keep')
+const savingProfile = ref(false)
 const isLocalProfile = computed(() => current.kind === 'local')
 const menuProfile = computed(() => profiles.value.find(profile => profile.id === profileMenu.profileID))
 const menuProfileIsLocal = computed(() => menuProfile.value?.kind === 'local')
@@ -1341,44 +1342,59 @@ function effectiveSecretAction(action: 'keep' | 'replace' | 'clear', value: stri
 }
 
 async function saveProfile() {
-  const wasDraft = !current.id
-  const payload = {
-    profile: current,
-    secrets: {
-      password_action: effectiveSecretAction(passwordAction.value, passwordInput.value),
-      password: passwordInput.value,
-      passphrase_action: effectiveSecretAction(passphraseAction.value, passphraseInput.value),
-      passphrase: passphraseInput.value,
-      security_token_action: effectiveSecretAction(securityTokenAction.value, securityTokenInput.value),
-      security_token: securityTokenInput.value
-    }
-  }
-  let saved: Profile
+  if (savingProfile.value) return false
+  savingProfile.value = true
   try {
-    saved = current.id
-      ? await putJSON<Profile>(`/api/profiles/${current.id}`, payload)
-      : await postJSON<Profile>('/api/profiles', payload)
-  } catch (error) {
-    ElMessage.error((error as Error).message)
-    return false
+    const wasDraft = !current.id
+    const payload = {
+      profile: current,
+      secrets: {
+        password_action: effectiveSecretAction(passwordAction.value, passwordInput.value),
+        password: passwordInput.value,
+        passphrase_action: effectiveSecretAction(passphraseAction.value, passphraseInput.value),
+        passphrase: passphraseInput.value,
+        security_token_action: effectiveSecretAction(securityTokenAction.value, securityTokenInput.value),
+        security_token: securityTokenInput.value
+      }
+    }
+    let saved: Profile
+    try {
+      saved = current.id
+        ? await putJSON<Profile>(`/api/profiles/${current.id}`, payload)
+        : await postJSON<Profile>('/api/profiles', payload)
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : String(error))
+      return false
+    }
+    if (wasDraft) {
+      draftOpen.value = false
+      draftSnapshot.value = {}
+      draftSecrets.value = { password: '', passphrase: '', securityToken: '' }
+    }
+    if (!saved.kind || saved.kind === 'remote') {
+      persistCommandMode(saved.id)
+    }
+    applyProfile(saved)
+    let postSaveError: unknown = null
+    try {
+      await loadProfiles()
+      await refreshLogs(true)
+    } catch (error) {
+      postSaveError = error
+    }
+    // Open terminal and SFTP pages keep their own profile cache for server
+    // lists, so they refresh as soon as this save lands instead of waiting for
+    // the manual refresh button.
+    notifyProfilesChanged()
+    if (postSaveError) {
+      ElMessage.error(postSaveError instanceof Error ? postSaveError.message : String(postSaveError))
+    } else {
+      ElMessage.success(t('launcher.profileSaved'))
+    }
+    return true
+  } finally {
+    savingProfile.value = false
   }
-  if (wasDraft) {
-    draftOpen.value = false
-    draftSnapshot.value = {}
-    draftSecrets.value = { password: '', passphrase: '', securityToken: '' }
-  }
-  if (!saved.kind || saved.kind === 'remote') {
-    persistCommandMode(saved.id)
-  }
-  applyProfile(saved)
-  await loadProfiles()
-  await refreshLogs(true)
-  // Open terminal and SFTP pages keep their own profile cache for server
-  // lists, so they refresh as soon as this save lands instead of waiting for
-  // the manual refresh button.
-  notifyProfilesChanged()
-  ElMessage.success(t('launcher.profileSaved'))
-  return true
 }
 
 async function deleteProfile() {

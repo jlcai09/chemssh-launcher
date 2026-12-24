@@ -3897,10 +3897,18 @@ async function createFolder(paneName: PaneName) {
   const name = await promptEntryName(t('sftp.newFolder'), t('sftp.folderName'))
   if (!tab || !name) return
   const path = joinPath(tab.path, name, tab.kind)
-  if (tab.kind === 'local') {
-    await postJSON('/api/local/mkdir', { path })
-  } else {
-    await postJSON('/api/sftp/mkdir', { session: tab.session, path })
+  try {
+    if (tab.kind === 'local') {
+      await postJSON('/api/local/mkdir', { path })
+    } else {
+      await postJSON('/api/sftp/mkdir', { session: tab.session, path })
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const tip = t('sftp.createFolderFailed', { error: message })
+    log(tip)
+    ElMessage.error(tip)
+    return
   }
   log(t('sftp.logCreateDirectory', { path }))
   await loadTab(paneName, tab)
@@ -3911,10 +3919,18 @@ async function createFile(paneName: PaneName) {
   const name = await promptEntryName(t('sftp.newFile'), t('sftp.fileName'))
   if (!tab || !name) return
   const path = joinPath(tab.path, name, tab.kind)
-  if (tab.kind === 'local') {
-    await postJSON('/api/local/create-file', { path })
-  } else {
-    await postJSON('/api/sftp/create-file', { session: tab.session, path })
+  try {
+    if (tab.kind === 'local') {
+      await postJSON('/api/local/create-file', { path })
+    } else {
+      await postJSON('/api/sftp/create-file', { session: tab.session, path })
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const tip = t('sftp.createFileFailed', { error: message })
+    log(tip)
+    ElMessage.error(tip)
+    return
   }
   log(t('sftp.logCreateFile', { path }))
   await loadTab(paneName, tab)
