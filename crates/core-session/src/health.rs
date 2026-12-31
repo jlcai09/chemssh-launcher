@@ -21,9 +21,19 @@ pub async fn wait_for_url(
     wait_for_url_with_options(target_url, timeout, interval, &HealthOptions::default()).await
 }
 
+/// Only the authority and path are safe to include in health-check logs.
+pub fn redact_health_url(target_url: &str) -> String {
+    let Ok(mut url) = Url::parse(target_url) else { return "<invalid URL>".into() };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 fn parse_http_target(target_url: &str) -> Result<(String, u16, String), SessionError> {
     let parsed = Url::parse(target_url)
-        .map_err(|e| SessionError::HealthCheck(format!("invalid health URL {target_url}: {e}")))?;
+        .map_err(|e| SessionError::HealthCheck(format!("invalid health URL: {e}")))?;
     if parsed.scheme() != "http" {
         return Err(SessionError::HealthCheck(format!(
             "unsupported health URL scheme {:?}",
@@ -32,7 +42,7 @@ fn parse_http_target(target_url: &str) -> Result<(String, u16, String), SessionE
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| SessionError::HealthCheck(format!("missing host in {target_url}")))?
+        .ok_or_else(|| SessionError::HealthCheck("missing host in health URL".to_string()))?
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     let path_and_query = match parsed.query() {
@@ -53,9 +63,10 @@ pub async fn probe_once(
     options: &HealthOptions,
 ) -> Result<u16, SessionError> {
     let (host, port, req_path) = parse_http_target(target_url)?;
+    let safe_url = redact_health_url(target_url);
     let status = probe_http_status(&host, port, &req_path, timeout, &options.headers)
         .await
-        .map_err(|detail| SessionError::HealthCheck(format!("health check failed for {target_url}: {detail}")))?;
+        .map_err(|detail| SessionError::HealthCheck(format!("health check failed for {safe_url}: {detail}")))?;
     if let Some(msg) = options.reject_statuses.get(&status) {
         let reason = if msg.is_empty() {
             format!("HTTP {status}")
@@ -63,14 +74,14 @@ pub async fn probe_once(
             msg.clone()
         };
         return Err(SessionError::HealthCheck(format!(
-            "health check failed for {target_url}: unexpected HTTP status {status}: {reason}"
+            "health check failed for {safe_url}: unexpected HTTP status {status}: {reason}"
         )));
     }
     if (200..=499).contains(&status) {
         Ok(status)
     } else {
         Err(SessionError::HealthCheck(format!(
-            "health check failed for {target_url}: unexpected HTTP status {status}"
+            "health check failed for {safe_url}: unexpected HTTP status {status}"
         )))
     }
 }
@@ -82,6 +93,7 @@ pub async fn wait_for_url_with_options(
     options: &HealthOptions,
 ) -> Result<(), SessionError> {
     let (host, port, req_path) = parse_http_target(target_url)?;
+    let safe_url = redact_health_url(target_url);
     let deadline = Instant::now() + timeout;
     let mut last_err;
 
@@ -99,7 +111,7 @@ pub async fn wait_for_url_with_options(
                         msg.clone()
                     };
                     return Err(SessionError::HealthCheck(format!(
-                        "health check failed for {target_url}: unexpected HTTP status {status}: {reason}"
+                        "health check failed for {safe_url}: unexpected HTTP status {status}: {reason}"
                     )));
                 }
                 if (200..=499).contains(&status) {
@@ -115,7 +127,7 @@ pub async fn wait_for_url_with_options(
         if Instant::now() >= deadline {
             let detail = last_err.unwrap_or_else(|| "timed out".to_string());
             return Err(SessionError::HealthCheck(format!(
-                "health check failed for {target_url}: {detail}"
+                "health check failed for {safe_url}: {detail}"
             )));
         }
 
@@ -187,20 +199,29 @@ fn parse_status_code(status_line: &str) -> Result<u16, String> {
         .next()
         .ok_or_else(|| "empty HTTP status line".to_string())?;
     if !version.starts_with("HTTP/") {
-        return Err(format!("malformed HTTP status line: {status_line:?}"));
+        return Err("malformed HTTP status line".into());
     }
     let code_str = parts
         .next()
         .ok_or_else(|| "missing HTTP status code".to_string())?;
     code_str
         .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status code: {code_str:?}"))
+        .map_err(|_| "invalid HTTP status code".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn removes_credentials_query_and_fragment_from_log_urls() {
+        assert_eq!(
+            redact_health_url("http://user:password@[::1]:8888/health?token=token#token"),
+            "http://[::1]:8888/health",
+        );
+        assert_eq!(redact_health_url("invalid?token=token"), "<invalid URL>");
+    }
 
     #[tokio::test]
     async fn health_check_sends_token_header_and_rejects_401_403() {

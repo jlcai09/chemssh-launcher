@@ -70,7 +70,7 @@ async function poll() {
       seen = true
       if (status.url) target = status.url
       if (status.phase === 'ready') return handoff()
-      if (status.phase === 'failed' || status.phase === 'stopped' || status.running === false) {
+      if (status.phase === 'failed' || status.phase === 'stopped' || status.phase === 'paused' || status.running === false) {
         return fail(status.last_error || '')
       }
     }

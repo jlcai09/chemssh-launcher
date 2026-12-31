@@ -8,6 +8,8 @@ base64 = "0.22"
 bytes = "1"
 core-config = { path = "../core-config" }
 hex = "0.4"
+hmac = "0.13"
+sha2-proof = { package = "sha2", version = "0.11" }
 rand = "0.10"
 regex = "1"
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
@@ -18,6 +20,16 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

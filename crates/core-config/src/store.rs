@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +54,7 @@ impl FileStore {
 
     pub fn duplicate(&self, id_or_name: &str) -> Result<Profile, ConfigError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = lock_config_file(&self.path)?;
         let mut copy = self.get_unlocked(id_or_name)?;
         copy.id = new_id();
         copy.name = format!("{} (Copy)", copy.name);
@@ -80,10 +82,14 @@ impl FileStore {
         Ok(out)
     }
 
-    /// Imports profiles from JSON, validating each entry and stripping secret flags.
+    /// Imports profiles as new records in one transaction. Imported IDs are
+    /// never trusted as vault namespaces or as permission to overwrite a profile.
     pub fn import_json(&self, raw_json: &str) -> Result<Vec<Profile>, ConfigError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let parsed: FileData = serde_json::from_str(raw_json)?;
+        let _file_guard = lock_config_file(&self.path)?;
+        let mut data = self.load()?;
+        let mut ids: HashSet<_> = data.profiles.iter().map(|p| p.id.clone()).collect();
         let mut imported = Vec::with_capacity(parsed.profiles.len());
         for mut profile in parsed.profiles {
             profile.local_proxy = profile.local_proxy.normalized();
@@ -91,21 +97,28 @@ impl FileStore {
             profile.has_password = false;
             profile.has_private_key_passphrase = false;
             profile.has_security_token = false;
+            loop {
+                profile.id = new_id();
+                if ids.insert(profile.id.clone()) {
+                    break;
+                }
+            }
             profile.validate()?;
-            let saved = self.save_unlocked(profile)?;
-            imported.push(saved);
+            imported.push(profile);
+        }
+        if !imported.is_empty() {
+            data.profiles.extend(imported.iter().cloned());
+            self.persist(data)?;
         }
         Ok(imported)
     }
 
     fn get_unlocked(&self, id_or_name: &str) -> Result<Profile, ConfigError> {
         let data = self.load()?;
-        for p in data.profiles {
-            if p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name) {
-                return Ok(p);
-            }
-        }
-        Err(ConfigError::ProfileNotFound(id_or_name.to_string()))
+        let mut profiles = data.profiles;
+        let position = profile_position(&profiles, id_or_name)
+            .ok_or_else(|| ConfigError::ProfileNotFound(id_or_name.to_string()))?;
+        Ok(profiles.swap_remove(position))
     }
 
     fn save_unlocked(&self, mut profile: Profile) -> Result<Profile, ConfigError> {
@@ -166,16 +179,15 @@ impl ProfileStore for FileStore {
 
     fn save(&self, profile: Profile) -> Result<Profile, ConfigError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = lock_config_file(&self.path)?;
         self.save_unlocked(profile)
     }
 
     fn delete(&self, id_or_name: &str) -> Result<(), ConfigError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = lock_config_file(&self.path)?;
         let mut data = self.load()?;
-        let pos = data
-            .profiles
-            .iter()
-            .position(|p| p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name))
+        let pos = profile_position(&data.profiles, id_or_name)
             .ok_or_else(|| ConfigError::ProfileNotFound(id_or_name.to_string()))?;
         data.profiles.remove(pos);
         self.persist(data)
@@ -183,6 +195,7 @@ impl ProfileStore for FileStore {
 
     fn reorder(&self, ids: &[String]) -> Result<(), ConfigError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = lock_config_file(&self.path)?;
         let mut data = self.load()?;
         let by_id: HashMap<String, Profile> = data
             .profiles
@@ -223,31 +236,80 @@ pub fn new_id() -> String {
     hex::encode(bytes)
 }
 
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
+fn profile_position(profiles: &[Profile], id_or_name: &str) -> Option<usize> {
+    profiles.iter().position(|profile| profile.id == id_or_name).or_else(|| {
+        profiles.iter().position(|profile| profile.name.eq_ignore_ascii_case(id_or_name))
+    })
+}
 
-    let mut content = serde_json::to_vec_pretty(value)?;
-    content.push(b'\n');
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
 
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("config"),
-        new_id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, &content)?;
+pub(crate) fn lock_config_file(path: &Path) -> Result<fs::File, ConfigError> {
+    fs::create_dir_all(parent_dir(path))?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp_path, path)?;
+    let file = options.open(path.with_file_name(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
+    let parent = parent_dir(path);
+    fs::create_dir_all(parent)?;
+    let mut content = serde_json::to_vec_pretty(value)?;
+    content.push(b'\n');
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&content)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn imports_are_atomic_and_never_reuse_credentials_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path().join("profiles.json"));
+        let mut original = Profile::remote_defaults();
+        original.name = "Existing server".into();
+        original.ssh_host = "original.example.com".into();
+        original.ssh_user = "user".into();
+        original.has_password = true;
+        let original = store.save(original).unwrap();
+
+        let mut incoming = original.clone();
+        incoming.name = "Imported server".into();
+        incoming.ssh_host = "imported.example.com".into();
+        incoming.has_private_key_passphrase = true;
+        incoming.has_security_token = true;
+        let mut invalid = incoming.clone();
+        invalid.name.clear();
+        let failed = serde_json::json!({"profiles": [&incoming, &invalid]});
+        assert!(store.import_json(&failed.to_string()).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        let valid = serde_json::json!({"profiles": [&incoming, &incoming]});
+        let imported = store.import_json(&valid.to_string()).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_ne!(imported[0].id, imported[1].id);
+        for profile in imported {
+            assert_ne!(profile.id, original.id);
+            assert!(!profile.has_password && !profile.has_private_key_passphrase && !profile.has_security_token);
+        }
+        let existing = store.get(&original.id).unwrap();
+        assert_eq!(existing.ssh_host, "original.example.com");
+        assert!(existing.has_password);
+    }
 }

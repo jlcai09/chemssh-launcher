@@ -48,7 +48,7 @@ test('cancellation does not finish before cleanup and a late commit does not ove
   const pending = deferred()
   const { queue, starts, listeners, enqueue } = makeQueue(() => pending.promise)
   const first = enqueue('/a')
-  assert.equal(starts[0].args.at(-1), true)
+  assert.equal(starts[0].args.at(-1), false)
   const cancelling = queue.cancel('download-1')
   assert.equal(queue.jobs.value[0].state, 'cancelling')
   pending.resolve(snapshot({ cancelled: true }))
@@ -83,4 +83,14 @@ test('failed cancel IPC cannot mask an independent download failure', async () =
   await assert.rejects(cancelling, /IPC rejected/)
   assert.deepEqual(await batch.done, ['failed'])
   assert.equal(queue.jobs.value[0].error, 'disk full')
+})
+
+test('a single path selected in the save picker never authorizes a late overwrite or automatic retry', async () => {
+  const { queue, starts, enqueue } = makeQueue()
+  const batch = enqueue('/file.txt')
+  assert.deepEqual(starts[0].args, ['session-1', '/file.txt', '/downloads/file.txt', 'download-1', false])
+  starts[0].reject(new Error('download destination already exists; choose a different file name and retry'))
+  assert.deepEqual(await batch.done, ['failed'])
+  assert.match(queue.jobs.value[0].error, /choose a different file name/)
+  assert.equal(starts.length, 1)
 })

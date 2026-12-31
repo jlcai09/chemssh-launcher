@@ -11,7 +11,7 @@ use bytes::Bytes;
 use core_config::Profile;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_TYPE, COOKIE, HOST, LOCATION, REFERER, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use rand::RngCore;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpStream;
@@ -34,15 +35,19 @@ use url::Url;
 
 use crate::chemssh_bridge::{BridgeHttpError, ChemSshBridgeOpenRequest};
 use crate::client_identity::ChemSshBridgeClientIdentity;
-use crate::commands::sessions::{profile_proxy_prefix, profile_proxy_slug, ActiveSession};
+use crate::commands::sessions::{profile_proxy_prefix, profile_proxy_slug, profile_proxy_slug_from_path, ActiveSession};
 use crate::state::AppState;
 
 const LAUNCHER_API_TOKEN_COOKIE: &str = "chemssh_launcher_token";
+const CHEMSSH_TOKEN_COOKIE: &str = "chemssh_token";
+pub(crate) const AUTH_SCOPE_QUERY: &str = "launcher_auth_scope";
+const HEADER_CHEMSSH_TOKEN: HeaderName = HeaderName::from_static("x-chemssh-token");
 const HEADER_LAUNCHER_TOKEN: HeaderName = HeaderName::from_static("x-chemssh-launcher-token");
 const CHEMSSH_PROXY_MAX_RETRIES: usize = 3;
 const CHEMSSH_PROXY_RETRY_BASE_MS: u64 = 200;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_HEADERS_IDLE: Duration = Duration::from_secs(45);
+const UPSTREAM_ARCHIVE_HEADERS_IDLE: Duration = Duration::from_secs(630);
 const UPSTREAM_BODY_IDLE: Duration = Duration::from_secs(60);
 const UPSTREAM_EVENT_STREAM_IDLE: Duration = Duration::from_secs(300);
 const MAX_BRIDGE_REQUEST_BODY_BYTES: usize = 1024 * 1024;
@@ -114,13 +119,14 @@ async fn send_with_header_idle(
     sender: &mut hyper::client::conn::http1::SendRequest<ProxyBody>,
     request: Request<ProxyBody>,
     mut activity: watch::Receiver<()>,
+    header_idle: Duration,
 ) -> Result<Result<Response<Incoming>, hyper::Error>, time::error::Elapsed> {
     let response = sender.send_request(request);
     tokio::pin!(response);
     // An active streaming upload can take longer than the header idle budget.
     // Reset that budget on upload frames, but not while the connection is stalled.
     loop {
-        match time::timeout(UPSTREAM_HEADERS_IDLE, async {
+        match time::timeout(header_idle, async {
             tokio::select! {
                 biased;
                 result = &mut response => Some(result),
@@ -224,8 +230,13 @@ pub async fn serve_proxy_listener(
 }
 
 async fn handle_request(req: Request<Incoming>, state: Arc<AppState>) -> Response<ProxyBody> {
-    let path = req.uri().path().to_string();
-    match path.as_str() {
+    let path = req.uri().path();
+    let scoped_bridge_path = profile_proxy_slug_from_path(path).and_then(|_| {
+        let (_, scoped) = path.trim_start_matches('/').split_once('/')?;
+        let scoped = scoped.strip_prefix("chemssh")?;
+        scoped.starts_with("/api/chemssh-bridge/").then_some(scoped)
+    });
+    match scoped_bridge_path.unwrap_or(path) {
         "/api/file-icon" => handle_file_icon(&req, &state),
         "/api/terminal-ws" => crate::terminal_ws::handle_terminal_ws(req, &state).await,
         "/api/chemssh-bridge/capabilities" => handle_bridge_capabilities(&req, &state).await,
@@ -319,11 +330,16 @@ pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Optio
 }
 
 async fn resolve_session(req: &Request<Incoming>, state: &AppState) -> Option<Arc<ActiveSession>> {
-    let query_pid = query_param(req.uri(), "profile_id");
-    let referer = header_str(req.headers(), &REFERER);
+    let uri = req.uri();
+    let query_pid = query_param(uri, "profile_id");
+    let referer = header_str(req.headers(), &REFERER).filter(|referer| {
+        let Some(host) = header_str(req.headers(), &HOST) else { return false };
+        let (Ok(referer), Ok(origin)) = (Url::parse(referer), Url::parse(&format!("http://{host}"))) else { return false };
+        referer.origin() == origin.origin()
+    });
     state
         .sessions
-        .find_for_proxy_request(query_pid.as_deref(), req.uri().path(), referer)
+        .find_for_proxy_request(query_pid.as_deref(), uri.path(), referer)
         .await
 }
 
@@ -359,9 +375,13 @@ async fn handle_bridge_capabilities(
         return json_error(405, "method not allowed", Some(&state.api_token));
     }
     let session = resolve_session(req, state).await;
+    let token = match bridge_request_token(req, session.as_ref()) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
     let caps = state
         .chemssh_bridge
-        .capabilities(state, session.as_ref())
+        .capabilities(state, session.as_ref(), token.as_deref())
         .await;
     json_response(StatusCode::OK, &caps, Some(&state.api_token))
 }
@@ -391,6 +411,10 @@ async fn handle_bridge_open(
         return json_error(403, err, Some(&state.api_token));
     }
     let session = resolve_session(&req, state).await;
+    let token = match bridge_request_token(&req, session.as_ref()) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
     let body_bytes = match read_limited_body(req.into_body(), MAX_BRIDGE_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
         Err(err) => return json_error(400, err, Some(&state.api_token)),
@@ -401,7 +425,7 @@ async fn handle_bridge_open(
     };
     match state
         .chemssh_bridge
-        .open_file(state, session.as_ref(), &parsed.path, text_mode)
+        .open_file(state, session.as_ref(), token.as_deref(), &parsed.path, text_mode)
         .await
     {
         Ok(resp) => json_response(StatusCode::OK, &resp, Some(&state.api_token)),
@@ -422,6 +446,9 @@ async fn handle_bridge_open_sync_events(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
     let session = resolve_session(req, state).await;
+    if let Err(response) = bridge_request_token(req, session.as_ref()) {
+        return response;
+    }
     let events = state
         .chemssh_bridge
         .open_sync_events(state, session.as_ref(), after)
@@ -515,6 +542,130 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
+pub(crate) fn profile_auth_scope(profile: &Profile) -> String {
+    // Profile IDs route requests, but do not identify their current credential
+    // recipient. Include both the SSH identity and the actual server address.
+    let target = if profile.is_local() {
+        (profile.local_host.to_ascii_lowercase(), profile.local_port)
+    } else {
+        (profile.remote_host.to_ascii_lowercase(), profile.remote_port)
+    };
+    let material = serde_json::to_vec(&(
+        &profile.id, profile.effective_kind(), profile.ssh_host.to_ascii_lowercase(),
+        profile.ssh_port, &profile.ssh_user, target,
+    )).expect("auth scope fields are serializable");
+    hex::encode(Sha256::digest(material))
+}
+
+fn scoped_cookie_name(auth_scope: &str) -> String {
+    format!("chemssh_scope_{auth_scope}_token")
+}
+
+fn valid_auth_scope(uri: &Uri, headers: &HeaderMap, auth_scope: &str) -> bool {
+    let mut has_explicit_credential = headers.contains_key(AUTHORIZATION)
+        || headers.contains_key(HEADER_CHEMSSH_TOKEN);
+    let mut checked = false;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+        if matches!(key.as_ref(), "token" | "access_token" | "chemssh_token") && !value.is_empty() {
+            has_explicit_credential = true;
+        }
+        if key == AUTH_SCOPE_QUERY {
+            if checked || value != auth_scope {
+                return false;
+            }
+            checked = true;
+        }
+    }
+    checked || !has_explicit_credential
+}
+
+fn stale_auth_scope_response() -> Response<ProxyBody> {
+    let mut response = json_response(StatusCode::CONFLICT, &serde_json::json!({
+        "error": {
+            "code": "AUTH_SCOPE_MISMATCH",
+            "message": "ChemSSH authentication target changed or is unscoped. Reopen the profile; if the issue persists, upgrade the ChemSSH server to the version paired with this Launcher before entering a token (认证目标已变更或服务端版本过旧，请重新打开配置或升级 ChemSSH 服务端)。"
+        }
+    }), None);
+    set_no_store(response.headers_mut());
+    response
+}
+
+fn unverified_credential_response() -> Response<ProxyBody> {
+    let mut response = json_response(StatusCode::CONFLICT, &serde_json::json!({
+        "error": {
+            "code": "UPSTREAM_IDENTITY_REQUIRED",
+            "message": "Launcher did not send the credential: upgrade the ChemSSH server to the version paired with this Launcher, then reconnect the profile. 未发送凭据，请升级 ChemSSH 服务端后重新连接。"
+        }
+    }), None);
+    set_no_store(response.headers_mut());
+    response
+}
+
+fn scoped_cookie<'a>(headers: &'a HeaderMap, auth_scope: &str) -> Option<&'a str> {
+    extract_cookie(headers, &scoped_cookie_name(auth_scope)).filter(|token| !token.is_empty())
+}
+
+fn present_header_token(headers: &HeaderMap) -> Option<&str> {
+    header_str(headers, &AUTHORIZATION)
+        .and_then(|v| v.split_once(' '))
+        .and_then(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer").then_some(token))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| header_str(headers, &HEADER_CHEMSSH_TOKEN).map(str::trim).filter(|v| !v.is_empty()))
+}
+
+fn present_query_token(query: Option<&str>) -> Option<String> {
+    url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(key, value)| matches!(key.as_ref(), "token" | "access_token") && !value.is_empty())
+        .map(|(_, value)| value.into_owned())
+}
+
+fn bridge_request_token(
+    req: &Request<Incoming>,
+    session: Option<&Arc<ActiveSession>>,
+) -> Result<Option<String>, Response<ProxyBody>> {
+    let Some(session) = session else { return Ok(None) };
+    let auth_scope = profile_auth_scope(session.profile());
+    if !valid_auth_scope(req.uri(), req.headers(), &auth_scope) {
+        return Err(stale_auth_scope_response());
+    }
+    Ok(present_header_token(req.headers()).map(str::to_owned)
+        .or_else(|| present_query_token(req.uri().query()))
+        .or_else(|| scoped_cookie(req.headers(), &auth_scope).map(str::to_owned)))
+}
+
+fn scope_upstream_cookies(headers: &mut HeaderMap, auth_scope: &str) {
+    let expected_name = scoped_cookie_name(auth_scope);
+    let cookies: Vec<HeaderValue> = headers.get_all(SET_COOKIE).iter()
+        .filter_map(|raw| {
+            let mut parts = raw.to_str().ok()?.split(';');
+            let (name, value) = parts.next()?.split_once('=')?;
+            if name.trim() != CHEMSSH_TOKEN_COOKIE {
+                return None;
+            }
+            // For compatibility with older unscoped API URLs the cookie's path is
+            // local-root. Its endpoint-scoped name, never forwarded upstream,
+            // is the isolation boundary. Drop upstream Domain/Path attributes.
+            let mut cookie = format!("{expected_name}={value}; Path=/; HttpOnly; SameSite=Lax");
+            for attr in parts {
+                let name = attr.split('=').next()?.trim();
+                if name.eq_ignore_ascii_case("secure")
+                    || name.eq_ignore_ascii_case("expires")
+                    || name.eq_ignore_ascii_case("max-age")
+                {
+                    cookie.push_str("; ");
+                    cookie.push_str(attr.trim());
+                }
+            }
+            HeaderValue::from_str(&cookie).ok()
+        })
+        .collect();
+    headers.remove(SET_COOKIE);
+    for cookie in cookies {
+        headers.append(SET_COOKIE, cookie);
+    }
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
@@ -536,21 +687,34 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
     }
 
     let html_wanted = wants_html(req.headers());
-    if html_wanted && !session.is_ready().await {
-        let refresh = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-        return loading_page_response(refresh);
+    if !session.is_ready().await {
+        if html_wanted {
+            let refresh = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+            return loading_page_response(refresh);
+        }
+        return json_error(503, "ChemSSH endpoint has not been verified yet", None);
     }
 
     let profile = session.profile().clone();
-    let target_host = profile.local_host.clone();
+    let auth_scope = profile_auth_scope(&profile);
+    if !valid_auth_scope(req.uri(), req.headers(), &auth_scope) {
+        return stale_auth_scope_response();
+    }
+    let presented_token = present_header_token(req.headers()).map(str::to_owned)
+        .or_else(|| present_query_token(req.uri().query()))
+        .or_else(|| scoped_cookie(req.headers(), &auth_scope).map(str::to_owned));
+    let target_host = session.local_target_host().await;
     let target_port = profile.local_port;
     let connect_addr = format_host_port(&target_host, target_port);
     let client_id = state.client_identity.client_id();
-    let sec_token = session.security_token().map(str::to_string);
+    let sec_token = session.security_token();
+    let sec_token = sec_token.filter(|_| presented_token.is_none());
+    let proof = session.connection_proof().await;
+    let has_credentials = sec_token.is_some() || presented_token.is_some()
+        || req.headers().contains_key(AUTHORIZATION) || req.headers().contains_key(HEADER_CHEMSSH_TOKEN);
+    if has_credentials && proof.is_none() {
+        return unverified_credential_response();
+    }
     let asset_prefix = profile_proxy_prefix(&profile);
 
     let is_upgrade = req.headers().contains_key(UPGRADE);
@@ -559,7 +723,7 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
         &target_path,
         req.uri().query(),
         &client_id,
-        sec_token.as_deref(),
+        sec_token,
     );
 
     if is_upgrade {
@@ -568,11 +732,21 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
             &connect_addr,
             &upstream_path_and_query,
             &client_id,
-            sec_token.as_deref(),
+            sec_token,
+            &auth_scope,
+            &session,
+            presented_token.as_deref(),
+            proof.as_ref(),
         )
         .await;
     }
 
+    let header_idle = match target_path.as_str() {
+        "/api/files/compress" | "/api/files/extract" | "/api/files/download-archive" => {
+            UPSTREAM_ARCHIVE_HEADERS_IDLE
+        }
+        _ => UPSTREAM_HEADERS_IDLE,
+    };
     let (parts, body) = req.into_parts();
     let can_retry_after_send = matches!(parts.method, Method::GET | Method::HEAD);
     let max_attempts = if !can_retry_after_send {
@@ -597,7 +771,7 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
         }
 
         // TCP connect retries before sending any body even for POST/PUT.
-        let stream = match connect_upstream_with_retry(&connect_addr, can_retry_after_send).await {
+        let mut stream = match connect_upstream_with_retry(&connect_addr, can_retry_after_send).await {
             Ok(s) => s,
             Err(err) => {
                 last_err = err;
@@ -616,6 +790,14 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
             }
         };
 
+        if let Some(proof) = proof.as_ref() {
+            // The challenge itself carries no token. Use the exact same TCP
+            // stream for the request, never a reconnect or pooled socket.
+            if let Err(err) = proof.verify(&mut stream, &connect_addr).await {
+                return json_error(502, err.to_string(), Some("UPSTREAM_IDENTITY_CHANGED"));
+            }
+        }
+
         let (upload_activity, activity) = watch::channel(());
         let upstream_req = build_upstream_request(
             &parts.method,
@@ -623,7 +805,8 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
             &upstream_path_and_query,
             &connect_addr,
             &client_id,
-            sec_token.as_deref(),
+            sec_token,
+            &auth_scope,
             html_wanted,
             false,
             match pending_body.take() {
@@ -663,8 +846,20 @@ async fn proxy_to_chemssh(req: Request<Incoming>, state: &AppState) -> Response<
             let _ = conn.await;
         });
 
-        match send_with_header_idle(&mut sender, upstream_req, activity).await {
+        match send_with_header_idle(&mut sender, upstream_req, activity, header_idle).await {
             Ok(Ok(upstream_resp)) => {
+                // A successful API request may be the first interactive login.
+                // Verify identity, with owner proof, before retaining its token
+                // for this session's stop operation. Never use it globally to
+                // authenticate unrelated browser requests.
+                if target_path.starts_with("/api/")
+                    && target_path != "/api/system/health"
+                    && upstream_resp.status().is_success()
+                {
+                    if let Some(token) = presented_token.as_deref() {
+                        session.cache_authenticated_browser_token(token).await;
+                    }
+                }
                 return transform_upstream_response(
                     upstream_resp,
                     &state.api_token,
@@ -747,17 +942,27 @@ async fn connect_upstream_with_retry(
     Err(last_err)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_websocket_upgrade(
     mut req: Request<Incoming>,
     connect_addr: &str,
     upstream_path_and_query: &str,
     client_id: &str,
     sec_token: Option<&str>,
+    auth_scope: &str,
+    session: &ActiveSession,
+    presented_token: Option<&str>,
+    proof: Option<&core_ssh::ConnectionProof>,
 ) -> Response<ProxyBody> {
-    let stream = match connect_upstream_with_retry(connect_addr, false).await {
+    let mut stream = match connect_upstream_with_retry(connect_addr, false).await {
         Ok(s) => s,
         Err(err) => return json_error(502, format!("connect ChemSSH websocket: {err}"), None),
     };
+    if let Some(proof) = proof {
+        if let Err(err) = proof.verify(&mut stream, connect_addr).await {
+            return json_error(502, err.to_string(), Some("UPSTREAM_IDENTITY_CHANGED"));
+        }
+    }
     let client_upgrade = hyper::upgrade::on(&mut req);
     let upstream_req = build_upstream_request(
         req.method(),
@@ -766,6 +971,7 @@ async fn handle_websocket_upgrade(
         connect_addr,
         client_id,
         sec_token,
+        auth_scope,
         false,
         true,
         empty_body(),
@@ -798,6 +1004,9 @@ async fn handle_websocket_upgrade(
         };
 
     if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(token) = presented_token {
+            session.cache_authenticated_browser_token(token).await;
+        }
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
         tokio::spawn(async move {
             if let (Ok(client_io), Ok(server_io)) = tokio::join!(client_upgrade, upstream_upgrade) {
@@ -809,6 +1018,7 @@ async fn handle_websocket_upgrade(
     }
 
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+    scope_upstream_cookies(&mut resp_parts.headers, auth_scope);
     if resp_parts.status != StatusCode::SWITCHING_PROTOCOLS {
         strip_hop_by_hop_headers(&mut resp_parts.headers, false);
     }
@@ -823,12 +1033,22 @@ fn build_upstream_request(
     connect_addr: &str,
     client_id: &str,
     sec_token: Option<&str>,
+    auth_scope: &str,
     html_wanted: bool,
     keep_upgrade: bool,
     body: ProxyBody,
 ) -> Request<ProxyBody> {
     let mut headers = orig_headers.clone();
     strip_hop_by_hop_headers(&mut headers, keep_upgrade);
+    headers.remove(HEADER_LAUNCHER_TOKEN);
+    headers.remove(COOKIE);
+    headers.remove(REFERER);
+    if let Some(token) = scoped_cookie(orig_headers, auth_scope) {
+        if let Ok(mut value) = HeaderValue::from_str(&format!("{CHEMSSH_TOKEN_COOKIE}={token}")) {
+            value.set_sensitive(true);
+            headers.insert(COOKIE, value);
+        }
+    }
 
     if let Ok(hv) = HeaderValue::from_str(connect_addr) {
         headers.insert(HOST, hv.clone());
@@ -851,8 +1071,9 @@ fn build_upstream_request(
     if let Some(tok) = sec_token {
         let clean = tok.replace(['\r', '\n', '\0'], "");
         if !clean.is_empty() {
-            if let Ok(hv) = HeaderValue::from_str(&clean) {
-                headers.insert(HeaderName::from_static("x-chemssh-token"), hv);
+            if let Ok(mut hv) = HeaderValue::from_str(&clean) {
+                hv.set_sensitive(true);
+                headers.insert(HEADER_CHEMSSH_TOKEN, hv);
             }
         }
     }
@@ -880,6 +1101,8 @@ async fn transform_upstream_response(
 ) -> Response<ProxyBody> {
     let (mut parts, body) = resp.into_parts();
     strip_hop_by_hop_headers(&mut parts.headers, false);
+    let auth_scope = profile_auth_scope(profile);
+    scope_upstream_cookies(&mut parts.headers, &auth_scope);
 
     if let Some(loc) = parts.headers.get(LOCATION).and_then(|v| v.to_str().ok()) {
         if let Some(rewritten) =
@@ -949,8 +1172,9 @@ async fn transform_upstream_response(
 
     let rewritten = rewrite_chemssh_asset_urls(&decoded, asset_prefix);
     let snippet = format!(
-        "{CHEMSSH_IMPORT_RELOADER_SCRIPT}{}",
-        chemssh_launcher_token_script(api_token)
+        "{CHEMSSH_IMPORT_RELOADER_SCRIPT}<script>window.__CHEMSSH_AUTH_SCOPE__={};</script>{}",
+        serde_json::to_string(&auth_scope).expect("auth scope is JSON serializable"),
+        chemssh_launcher_token_script(api_token, asset_prefix)
     );
     let injected = inject_after_head_open(&rewritten, snippet.as_bytes());
 
@@ -1087,13 +1311,10 @@ pub fn rewrite_upstream_path_and_query(
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     if let Some(q) = orig_query {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-            if k == "profile_id" || k == "launcher_open_seq" {
+            if k == "profile_id" || k == "launcher_open_seq" || k == AUTH_SCOPE_QUERY || k == "chemssh_token" {
                 continue;
             }
             if is_ws && !client_id.is_empty() && k == "client_id" {
-                continue;
-            }
-            if is_ws && security_token.is_some() && k == "token" {
                 continue;
             }
             ser.append_pair(&k, &v);
@@ -1103,7 +1324,7 @@ pub fn rewrite_upstream_path_and_query(
         if !client_id.is_empty() {
             ser.append_pair("client_id", client_id);
         }
-        if let Some(tok) = security_token {
+        if let Some(tok) = security_token.filter(|_| present_query_token(orig_query).is_none()) {
             let clean = tok.replace(['\r', '\n', '\0'], "");
             if !clean.is_empty() {
                 ser.append_pair("token", &clean);
@@ -1118,14 +1339,15 @@ pub fn rewrite_upstream_path_and_query(
     }
 }
 
-pub fn chemssh_launcher_token_script(api_token: &str) -> String {
+pub fn chemssh_launcher_token_script(api_token: &str, asset_prefix: &str) -> String {
     let fallback_json = serde_json::to_string(api_token).unwrap_or_else(|_| "\"\"".to_string());
+    let scope = serde_json::to_string(asset_prefix).expect("str is JSON serializable");
     format!(
         r#"<script>(function(){{
-var C='chemssh_launcher_token',H='X-ChemSSH-Launcher-Token',P='/api/chemssh-bridge/',F={fallback_json};
+var C='chemssh_launcher_token',H='X-ChemSSH-Launcher-Token',P='/api/chemssh-bridge/',S={scope},F={fallback_json};
 function token(){{var parts=document.cookie?document.cookie.split(';'):[];for(var i=0;i<parts.length;i++){{var item=parts[i].trim();if(item.indexOf(C+'=')===0){{return decodeURIComponent(item.slice(C.length+1));}}}}return F||'';}}
 function origin(){{try{{return window.location.origin||(window.location.protocol+'//'+window.location.host);}}catch(e){{return '';}}}}
-function inScope(url){{try{{var target=new URL(url,window.location.href);return target.origin===origin()&&target.pathname.indexOf(P)===0;}}catch(e){{return false;}}}}
+function inScope(url){{try{{var target=new URL(url,window.location.href);return target.origin===origin()&&(target.pathname.indexOf(P)===0||target.pathname.indexOf(S+P)===0);}}catch(e){{return false;}}}}
 var originalFetch=window.fetch;
 if(typeof originalFetch!=='function'){{return;}}
 window.fetch=function(input,init){{
@@ -1350,6 +1572,90 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_edit_changes_cookie_scope_and_rejects_stale_browser_tokens() {
+        let mut profile = test_profile();
+        profile.ssh_host = "old.example".into();
+        profile.ssh_user = "user".into();
+        let old = profile_auth_scope(&profile);
+        profile.ssh_host = "new.example".into();
+        let new = profile_auth_scope(&profile);
+        assert_ne!(old, new);
+        let mut incoming = HeaderMap::new();
+        incoming.insert(COOKIE, HeaderValue::from_str(
+            &format!("{}=test-old-token", scoped_cookie_name(&old)),
+        ).unwrap());
+        assert!(scoped_cookie(&incoming, &new).is_none());
+        incoming.insert(AUTHORIZATION, HeaderValue::from_static("Bearer test-old-token"));
+        let stale: Uri = format!("/api/x?launcher_auth_scope={old}").parse().unwrap();
+        let current: Uri = format!("/api/x?launcher_auth_scope={new}").parse().unwrap();
+        let absent = Uri::from_static("/api/x");
+        assert!(!valid_auth_scope(&stale, &incoming, &new));
+        assert!(!valid_auth_scope(&absent, &incoming, &new));
+        assert!(valid_auth_scope(&current, &incoming, &new));
+        assert_eq!(rewrite_upstream_path_and_query("/api/x", current.query(), "", None), "/api/x");
+        assert!(!valid_auth_scope(&Uri::from_static("/api/x?token=old"), &HeaderMap::new(), &new));
+    }
+
+    #[tokio::test]
+    async fn older_web_authentication_has_actionable_upgrade_message() {
+        let stale = stale_auth_scope_response();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let bytes = stale.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["code"], "AUTH_SCOPE_MISMATCH");
+        assert!(error["error"]["message"].as_str().unwrap().contains("upgrade the ChemSSH server"));
+        let no_proof = unverified_credential_response();
+        assert_eq!(no_proof.status(), StatusCode::CONFLICT);
+        let bytes = no_proof.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["code"], "UPSTREAM_IDENTITY_REQUIRED");
+        assert!(error["error"]["message"].as_str().unwrap().contains("did not send the credential"));
+    }
+
+    #[test]
+    fn proxy_keeps_only_the_selected_profiles_cookie_and_strips_launcher_token() {
+        let a = scoped_cookie_name("example-a");
+        let b = scoped_cookie_name("example-b");
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "chemssh_launcher_token=launcher; chemssh_token=old; {a}=token-a; {b}=token-b"
+            )).unwrap(),
+        );
+        incoming.insert(HEADER_LAUNCHER_TOKEN, HeaderValue::from_static("launcher"));
+        incoming.insert(REFERER, HeaderValue::from_static("http://127.0.0.1/"));
+        let req = build_upstream_request(
+            &Method::GET, &incoming, "/api/system/identity", "127.0.0.1:8888",
+            "client", None, "example-b", false, false, empty_body(),
+        );
+        assert_eq!(req.headers().get(COOKIE).unwrap(), "chemssh_token=token-b");
+        assert!(req.headers().get(HEADER_LAUNCHER_TOKEN).is_none());
+        assert!(req.headers().get(REFERER).is_none());
+
+        let mut response = HeaderMap::new();
+        response.append(SET_COOKIE, HeaderValue::from_static("chemssh_token=token-b; Path=/api"));
+        response.append(SET_COOKIE, HeaderValue::from_static("chemssh_launcher_token=ignored"));
+        scope_upstream_cookies(&mut response, "example-b");
+        let cookies: Vec<_> = response.get_all(SET_COOKIE).iter().collect();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            cookies[0].to_str().unwrap(),
+            format!("{b}=token-b; Path=/; HttpOnly; SameSite=Lax"),
+        );
+    }
+
+    #[test]
+    fn websocket_prefers_explicit_auth_query_to_profile_fallback() {
+        let path = rewrite_upstream_path_and_query(
+            "/api/terminal/ws/id",
+            Some("profile_id=example&token=interactive-token&client_id=browser"),
+            "launcher-client", Some("old-token"),
+        );
+        assert_eq!(path, "/api/terminal/ws/id?token=interactive-token&client_id=launcher-client");
+    }
+
+    #[test]
     fn rewrites_target_paths_for_escaped_and_bare_prefixes() {
         let p = test_profile();
         assert_eq!(chemssh_proxy_target_path("/team%20box/chemssh", &p), "/");
@@ -1363,7 +1669,7 @@ mod tests {
         );
         assert_eq!(
             rewrite_chemssh_location_header("/assets/app.js", "127.0.0.1", 8888, &p).as_deref(),
-            Some("/team%20box/chemssh/assets/app.js")
+            Some("/remote-1/chemssh/assets/app.js")
         );
     }
 
@@ -1373,7 +1679,7 @@ mod tests {
         let scoped = rewrite_chemssh_asset_urls(body, "/team%20box/chemssh");
         let snippet = format!(
             "{CHEMSSH_IMPORT_RELOADER_SCRIPT}{}",
-            chemssh_launcher_token_script("tok-123")
+            chemssh_launcher_token_script("tok-123", "/team%20box/chemssh")
         );
         let injected = inject_after_head_open(&scoped, snippet.as_bytes());
         let text = String::from_utf8(injected).unwrap();
@@ -1446,6 +1752,8 @@ mod tests {
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
 
+        const KEY: [u8; 32] = [9; 32];
+
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = upstream.accept().await else {
@@ -1456,6 +1764,21 @@ mod tests {
                     let Ok(n) = sock.read(&mut buf).await else {
                         return;
                     };
+                    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+                    use hmac::{Hmac, KeyInit, Mac};
+                    let challenge = String::from_utf8_lossy(&buf[..n]);
+                    assert!(challenge.starts_with("HEAD /__chemssh_launcher_proof "));
+                    assert!(!challenge.contains("sec-tok-9"));
+                    let nonce = challenge.lines().find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("x-chemssh-launcher-nonce").then(|| val.trim())
+                    }).unwrap();
+                    let mut mac = Hmac::<sha2_proof::Sha256>::new_from_slice(&KEY).unwrap();
+                    mac.update(b"chemssh-proxy-connection-v1\0");
+                    mac.update(&URL_SAFE_NO_PAD.decode(nonce).unwrap());
+                    let tag = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+                    sock.write_all(format!("HTTP/1.1 204 No Content\r\nX-ChemSSH-Launcher-Signature: {tag}\r\n\r\n").as_bytes()).await.unwrap();
+                    let Ok(n) = sock.read(&mut buf).await else { return };
                     let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let first_line = req_text.lines().next().unwrap_or("");
 
@@ -1552,7 +1875,14 @@ mod tests {
             stop_requested: AtomicBool::new(false),
             remote_pid: Mutex::new(123),
             workspace_root: Mutex::new(ws_root.to_string_lossy().into_owned()),
+            expected_workspace_root: Mutex::new(None),
+            authentication: Mutex::new(Default::default()),
         });
+        {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let proof = core_ssh::ConnectionProof::from_key(upstream_addr, &URL_SAFE_NO_PAD.encode(KEY)).unwrap();
+            assert!(active.pin_owner(123, &ws_root.to_string_lossy(), proof).await);
+        }
         state
             .sessions
             .insert_active_for_test(profile.id.clone(), active)
@@ -1570,8 +1900,9 @@ mod tests {
         )
         .await;
         assert!(html_resp.contains("200 OK"), "{html_resp}");
-        assert!(html_resp.contains("/Local%20Lab/chemssh/assets/app.js"));
+        assert!(html_resp.contains("/local-ws/chemssh/assets/app.js"));
         assert!(html_resp.contains("X-ChemSSH-Launcher-Token"));
+        assert!(html_resp.contains(&format!("window.__CHEMSSH_AUTH_SCOPE__=\"{}\"", profile_auth_scope(&profile))));
         assert!(
             html_resp
                 .to_ascii_lowercase()
@@ -1739,6 +2070,8 @@ mod tests {
             stop_requested: AtomicBool::new(false),
             remote_pid: Mutex::new(0),
             workspace_root: Mutex::new(String::new()),
+            expected_workspace_root: Mutex::new(None),
+            authentication: Mutex::new(Default::default()),
         });
         state
             .sessions

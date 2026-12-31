@@ -10,7 +10,8 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::{username, SecretError, SecretStore};
+use crate::file_io::{lock_vault, write_vault};
+use crate::{username, SecretError, SecretStore, KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN};
 
 const VAULT_VERSION: u32 = 1;
 const ARGON2_TIME_COST: u32 = 3;
@@ -112,19 +113,18 @@ impl VaultStore {
             .map_err(|_| SecretError::Vault("failed to serialize vault file".into()))?;
         out.push(b'\n');
 
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+        write_vault(&self.path, &out)
+    }
+
+    fn delete_entries(&self, profile_id: &str, keys: &[&str]) -> Result<(), SecretError> {
+        let _guard = lock_vault(&self.path)?;
+        let mut values = self.load()?;
+        let before = values.len();
+        for key in keys {
+            values.remove(&username(profile_id, key));
         }
-        fs::write(&self.path, out)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+        if values.len() != before {
+            self.save(&values)?;
         }
         Ok(())
     }
@@ -149,19 +149,23 @@ impl VaultStore {
 
 impl SecretStore for VaultStore {
     fn set(&self, profile_id: &str, key: &str, value: &str) -> Result<(), SecretError> {
+        let _guard = lock_vault(&self.path)?;
         let mut values = self.load()?;
         values.insert(username(profile_id, key), value.to_string());
         self.save(&values)
     }
 
     fn get(&self, profile_id: &str, key: &str) -> Result<Option<String>, SecretError> {
+        let _guard = lock_vault(&self.path)?;
         let values = self.load()?;
         Ok(values.get(&username(profile_id, key)).cloned())
     }
 
     fn delete(&self, profile_id: &str, key: &str) -> Result<(), SecretError> {
-        let mut values = self.load()?;
-        values.remove(&username(profile_id, key));
-        self.save(&values)
+        self.delete_entries(profile_id, &[key])
+    }
+
+    fn delete_profile_secrets(&self, profile_id: &str) -> Result<(), SecretError> {
+        self.delete_entries(profile_id, &[KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN])
     }
 }

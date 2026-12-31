@@ -227,6 +227,16 @@ pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn build_curl_args(base_args: &[String], use_proxy: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(base_args.len() + 2);
+    if !use_proxy {
+        args.push("--noproxy".into());
+        args.push("*".into());
+    }
+    args.extend_from_slice(base_args);
+    args
+}
+
 async fn run_curl(args: &[String], timeout_dur: Duration) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(args).kill_on_drop(true);
@@ -253,17 +263,76 @@ async fn run_curl(args: &[String], timeout_dur: Duration) -> Result<Vec<u8>, Str
     Ok(output.stdout)
 }
 
+enum ManifestFetchOutcome {
+    Found {
+        manifest: ReleaseManifest,
+        prefix: String,
+    },
+    NotFound {
+        prefix: String,
+    },
+}
+
+async fn check_manifest_direct_then_proxy<F, Fut>(
+    manifest_url: &str,
+    mut fetch: F,
+) -> Result<ManifestFetchOutcome, String>
+where
+    F: FnMut(String, bool, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut direct_err = String::new();
+    let mut proxy_err = String::new();
+
+    for use_proxy in [false, true] {
+        let mut last_err = String::new();
+        for (idx, &prefix) in SOURCE_PREFIXES.iter().enumerate() {
+            let url = apply_proxy_prefix(manifest_url, prefix);
+            match fetch(url, use_proxy, idx).await {
+                Ok(bytes) => match serde_json::from_slice::<ReleaseManifest>(&bytes) {
+                    Ok(manifest) if !manifest.version.trim().is_empty() => {
+                        return Ok(ManifestFetchOutcome::Found {
+                            manifest,
+                            prefix: prefix.to_string(),
+                        });
+                    }
+                    Ok(_) => {
+                        last_err = "manifest missing version field".into();
+                    }
+                    Err(e) => {
+                        last_err = format!("invalid manifest JSON: {e}");
+                    }
+                },
+                Err(err) => {
+                    // HTTP 404 means the server is reachable, but the latest GitHub Release
+                    // does not publish `launcher-latest.json` yet (e.g. only legacy 0.3.x releases exist).
+                    if err.contains("404") {
+                        return Ok(ManifestFetchOutcome::NotFound {
+                            prefix: prefix.to_string(),
+                        });
+                    }
+                    last_err = err;
+                }
+            }
+        }
+        if use_proxy {
+            proxy_err = last_err;
+        } else {
+            direct_err = last_err;
+        }
+    }
+
+    Err(format!(
+        "failed to check launcher updates from all sources (direct: {direct_err}; proxy: {proxy_err})"
+    ))
+}
+
 #[tauri::command]
 pub async fn check_launcher_update(
     state: State<'_, AppState>,
 ) -> Result<LauncherUpdateCheck, String> {
-    let mut last_err = String::new();
-    let mut saw_not_found_prefix: Option<String> = None;
-    let mut fetched: Option<(ReleaseManifest, String)> = None;
-
     let manifest_url = format!("{LATEST_RELEASE_URL}/download/launcher-latest.json");
-    for (idx, &prefix) in SOURCE_PREFIXES.iter().enumerate() {
-        let url = apply_proxy_prefix(&manifest_url, prefix);
+    let outcome = check_manifest_direct_then_proxy(&manifest_url, |url, use_proxy, idx| async move {
         // Official GitHub gets a short 2.5s connect timeout so users behind
         // slow/blocked networks fall back to China mirrors quickly.
         let (connect_timeout, max_time, exec_timeout) = if idx == 0 {
@@ -271,7 +340,7 @@ pub async fn check_launcher_update(
         } else {
             ("5", "10", Duration::from_secs(12))
         };
-        let args = vec![
+        let base_args = vec![
             "-fsSL".into(),
             "--connect-timeout".into(),
             connect_timeout.into(),
@@ -279,33 +348,13 @@ pub async fn check_launcher_update(
             max_time.into(),
             url,
         ];
-        match run_curl(&args, exec_timeout).await {
-            Ok(bytes) => match serde_json::from_slice::<ReleaseManifest>(&bytes) {
-                Ok(manifest) if !manifest.version.trim().is_empty() => {
-                    fetched = Some((manifest, prefix.to_string()));
-                    break;
-                }
-                Ok(_) => {
-                    last_err = "manifest missing version field".into();
-                }
-                Err(e) => {
-                    last_err = format!("invalid manifest JSON: {e}");
-                }
-            },
-            Err(err) => {
-                // HTTP 404 means the server is reachable, but the latest GitHub Release
-                // does not publish `launcher-latest.json` yet (e.g. only legacy 0.3.x releases exist).
-                if err.contains("404") {
-                    saw_not_found_prefix = Some(prefix.to_string());
-                    break;
-                }
-                last_err = err;
-            }
-        }
-    }
+        let args = build_curl_args(&base_args, use_proxy);
+        run_curl(&args, exec_timeout).await
+    })
+    .await?;
 
-    if fetched.is_none() {
-        if let Some(prefix) = saw_not_found_prefix {
+    let (manifest, winning_prefix) = match outcome {
+        ManifestFetchOutcome::NotFound { prefix } => {
             state.updater.set_preferred_prefix(prefix.clone());
             let current = APP_VERSION.to_string();
             return Ok(LauncherUpdateCheck {
@@ -321,10 +370,8 @@ pub async fn check_launcher_update(
                 can_self_update: false,
             });
         }
-    }
-
-    let (manifest, winning_prefix) = fetched
-        .ok_or_else(|| format!("failed to check launcher updates from all sources: {last_err}"))?;
+        ManifestFetchOutcome::Found { manifest, prefix } => (manifest, prefix),
+    };
 
     state.updater.set_preferred_prefix(winning_prefix.clone());
     let current = APP_VERSION.to_string();
@@ -404,8 +451,8 @@ pub async fn download_launcher_update(
     result
 }
 
-async fn fetch_update(candidate_url: String, path: PathBuf) -> Result<(), String> {
-    let args = vec![
+async fn fetch_update(candidate_url: String, path: PathBuf, use_proxy: bool) -> Result<(), String> {
+    let base_args = vec![
         "-fsSL".into(),
         "--connect-timeout".into(),
         "8".into(),
@@ -417,6 +464,7 @@ async fn fetch_update(candidate_url: String, path: PathBuf) -> Result<(), String
         path.to_string_lossy().to_string(),
         candidate_url,
     ];
+    let args = build_curl_args(&base_args, use_proxy);
     run_curl(&args, Duration::from_secs(600)).await.map(|_| ())
 }
 
@@ -426,7 +474,7 @@ async fn download_verified<F: std::future::Future<Output = Result<(), String>>>(
     download_url: String,
     sha256: String,
     total_size: Option<u64>,
-    mut fetch: impl FnMut(String, PathBuf) -> F,
+    mut fetch: impl FnMut(String, PathBuf, bool) -> F,
 ) -> Result<DownloadResult, String> {
     let trimmed_url = download_url.trim().to_string();
     if trimmed_url.is_empty()
@@ -478,66 +526,84 @@ async fn download_verified<F: std::future::Future<Output = Result<(), String>>>(
         .into_temp_path();
     let tmp_path = tmp.to_path_buf();
     let prefixes = updater.ordered_prefixes();
-    let mut last_err = String::new();
+    let mut direct_err = String::new();
+    let mut proxy_err = String::new();
 
-    for prefix in prefixes {
-        let source = source_label(&prefix);
-        let candidate_url = apply_proxy_prefix(&trimmed_url, &prefix);
-        updater.set_progress(
-            UpdateProgress {
-                phase: "downloading".into(),
-                downloaded_bytes: 0,
-                total_bytes: total,
-                percent: 0,
-                source: source.clone(),
-                message: format!("downloading from {source}"),
-                error: String::new(),
-            },
-            Some(tmp_path.clone()),
-        );
+    for use_proxy in [false, true] {
+        let mut last_err = String::new();
+        for prefix in &prefixes {
+            let source = source_label(prefix);
+            let display_source = if use_proxy {
+                format!("{source} (proxy)")
+            } else {
+                source.clone()
+            };
+            let candidate_url = apply_proxy_prefix(&trimmed_url, prefix);
+            updater.set_progress(
+                UpdateProgress {
+                    phase: "downloading".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: total,
+                    percent: 0,
+                    source: display_source.clone(),
+                    message: format!("downloading from {display_source}"),
+                    error: String::new(),
+                },
+                Some(tmp_path.clone()),
+            );
 
-        match fetch(candidate_url, tmp_path.clone()).await {
-            Ok(_) => {
-                updater.set_progress(
-                    UpdateProgress {
-                        phase: "verifying".into(),
-                        downloaded_bytes: fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(total),
-                        total_bytes: total,
-                        percent: 99,
-                        source: source.clone(),
-                        message: "verifying SHA-256 checksum".into(),
-                        error: String::new(),
-                    },
-                    None,
-                );
-                let verify_path = tmp_path.clone();
-                let actual_sha =
-                    tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
-                        .await
-                        .map_err(|e| format!("checksum task failed: {e}"))??;
-                if actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                    tmp.persist(&cache_path)
-                        .map_err(|e| format!("cannot cache verified update: {e}"))?;
-                    updater.set_preferred_prefix(prefix);
-                    return Ok(updater.mark_ready(
-                        PreparedUpdate {
-                            path: cache_path,
-                            sha256: expected_sha,
+            match fetch(candidate_url, tmp_path.clone(), use_proxy).await {
+                Ok(_) => {
+                    updater.set_progress(
+                        UpdateProgress {
+                            phase: "verifying".into(),
+                            downloaded_bytes: fs::metadata(&tmp_path)
+                                .map(|m| m.len())
+                                .unwrap_or(total),
+                            total_bytes: total,
+                            percent: 99,
+                            source: display_source.clone(),
+                            message: "verifying SHA-256 checksum".into(),
+                            error: String::new(),
                         },
-                        false,
-                    ));
+                        None,
+                    );
+                    let verify_path = tmp_path.clone();
+                    let actual_sha =
+                        tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
+                            .await
+                            .map_err(|e| format!("checksum task failed: {e}"))??;
+                    if actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                        tmp.persist(&cache_path)
+                            .map_err(|e| format!("cannot cache verified update: {e}"))?;
+                        updater.set_preferred_prefix(prefix.clone());
+                        return Ok(updater.mark_ready(
+                            PreparedUpdate {
+                                path: cache_path,
+                                sha256: expected_sha,
+                            },
+                            false,
+                        ));
+                    }
+                    last_err = format!(
+                        "SHA-256 mismatch from {display_source}: expected {expected_sha}, got {actual_sha}"
+                    );
                 }
-                last_err = format!(
-                    "SHA-256 mismatch from {source}: expected {expected_sha}, got {actual_sha}"
-                );
+                Err(err) => {
+                    last_err = format!("{display_source}: {err}");
+                }
             }
-            Err(err) => {
-                last_err = format!("{source}: {err}");
-            }
+        }
+        if use_proxy {
+            proxy_err = last_err;
+        } else {
+            direct_err = last_err;
         }
     }
 
-    Err(format!("update download failed: {last_err}"))
+    Err(format!(
+        "update download failed (direct: {direct_err}; proxy: {proxy_err})"
+    ))
 }
 
 fn backup_path(exe: &Path, pid: u32) -> PathBuf {
@@ -698,7 +764,7 @@ mod tests {
                 "https://example.com/update.exe".into(),
                 sha.clone(),
                 Some(3),
-                |_, path| {
+                |_, path, _| {
                     requests += 1;
                     std::future::ready(fs::write(path, b"new").map_err(|e| e.to_string()))
                 },
@@ -733,7 +799,7 @@ mod tests {
             url.into(),
             hex::encode(Sha256::digest(b"v2!")),
             Some(3),
-            |_, path| async move { fs::write(path, b"bad").map_err(|e| e.to_string()) },
+            |_, path, _| async move { fs::write(path, b"bad").map_err(|e| e.to_string()) },
         )
         .await;
         assert!(result.is_err());
@@ -745,7 +811,7 @@ mod tests {
             url.into(),
             cached.sha256,
             Some(3),
-            |_, path| async move { fs::write(path, b"new").map_err(|e| e.to_string()) },
+            |_, path, _| async move { fs::write(path, b"new").map_err(|e| e.to_string()) },
         )
         .await
         .unwrap();
@@ -886,5 +952,76 @@ mod tests {
         );
         assert!(is_valid_sha256(&hash));
         assert!(!is_valid_sha256("not-a-hash"));
+    }
+
+    #[test]
+    fn build_curl_args_sets_noproxy_only_for_direct_mode() {
+        let base = vec!["-fsSL".to_string(), "https://example.com".to_string()];
+        let direct = build_curl_args(&base, false);
+        assert_eq!(&direct[..2], ["--noproxy", "*"]);
+        assert_eq!(&direct[2..], base.as_slice());
+
+        let proxied = build_curl_args(&base, true);
+        assert_eq!(proxied, base);
+    }
+
+    #[tokio::test]
+    async fn check_manifest_tries_all_direct_sources_before_proxy() {
+        let manifest_url = "https://github.com/jlcai09/chemssh-launcher/releases/latest/download/launcher-latest.json";
+        let mut calls = Vec::new();
+        let outcome = check_manifest_direct_then_proxy(manifest_url, |url, use_proxy, idx| {
+            calls.push((use_proxy, idx, url));
+            let res = if use_proxy && idx == 0 {
+                Ok(br#"{"version":"0.4.5"}"#.to_vec())
+            } else {
+                Err("connect failed".to_string())
+            };
+            std::future::ready(res)
+        })
+        .await
+        .unwrap();
+
+        match outcome {
+            ManifestFetchOutcome::Found { manifest, prefix } => {
+                assert_eq!(manifest.version, "0.4.5");
+                assert_eq!(prefix, "");
+            }
+            ManifestFetchOutcome::NotFound { .. } => panic!("expected Found"),
+        }
+        assert_eq!(calls.len(), SOURCE_PREFIXES.len() + 1);
+        assert!(calls[..SOURCE_PREFIXES.len()].iter().all(|(p, _, _)| !p));
+        assert!(calls[SOURCE_PREFIXES.len()].0);
+    }
+
+    #[tokio::test]
+    async fn check_manifest_reports_both_direct_and_proxy_errors_when_all_fail() {
+        let manifest_url = "https://github.com/jlcai09/chemssh-launcher/releases/latest/download/launcher-latest.json";
+        let err = check_manifest_direct_then_proxy(manifest_url, |_, use_proxy, _| {
+            std::future::ready(Err(if use_proxy {
+                "proxy refused".to_string()
+            } else {
+                "direct timeout".to_string()
+            }))
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("direct: direct timeout"));
+        assert!(err.contains("proxy: proxy refused"));
+    }
+
+    #[tokio::test]
+    async fn check_manifest_stops_on_404_without_trying_proxy() {
+        let manifest_url = "https://github.com/jlcai09/chemssh-launcher/releases/latest/download/launcher-latest.json";
+        let mut calls = 0;
+        let outcome = check_manifest_direct_then_proxy(manifest_url, |_, use_proxy, _| {
+            calls += 1;
+            assert!(!use_proxy);
+            std::future::ready(Err("curl exited with 22: 404 Not Found".to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ManifestFetchOutcome::NotFound { .. }));
+        assert_eq!(calls, 1);
     }
 }

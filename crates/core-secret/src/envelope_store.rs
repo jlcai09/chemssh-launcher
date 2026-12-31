@@ -10,6 +10,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+use crate::file_io::{lock_vault, write_vault};
 use crate::keyring_store::read_entry_flexible;
 use crate::{
     username, SecretError, SecretStore, KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN,
@@ -117,7 +118,7 @@ impl MasterKeyProvider for KeyringMasterKeyProvider {
 
 /// Envelope-encrypted local secret vault:
 /// - All profile secrets live in a single AES-256-GCM encrypted file (`secrets.vault.json`),
-///   written atomically under an internal mutex.
+///   written atomically under a cross-process file lock.
 /// - Only one random 256-bit master key is stored in the OS credential store.
 /// - Optionally migrates legacy per-profile OS keyring entries into the vault and deletes
 ///   the legacy entries only after the vault file is safely persisted.
@@ -126,7 +127,6 @@ pub struct EnvelopeVaultStore {
     key_provider: Arc<dyn MasterKeyProvider>,
     legacy: Option<Arc<dyn SecretStore>>,
     cached_key: Mutex<Option<[u8; MASTER_KEY_LEN]>>,
-    io_lock: Mutex<()>,
 }
 
 impl EnvelopeVaultStore {
@@ -140,7 +140,6 @@ impl EnvelopeVaultStore {
             key_provider,
             legacy,
             cached_key: Mutex::new(None),
-            io_lock: Mutex::new(()),
         }
     }
 
@@ -162,7 +161,7 @@ impl EnvelopeVaultStore {
             return Ok(MigrationReport::default());
         }
 
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_vault(&self.path)?;
         let mut values = self.load_map_unlocked()?;
         let mut dirty = false;
         let mut migrated = 0usize;
@@ -303,6 +302,32 @@ impl EnvelopeVaultStore {
             .map_err(|_| SecretError::Vault("invalid decrypted envelope vault payload".into()))
     }
 
+    fn delete_entries(&self, profile_id: &str, keys: &[&str]) -> Result<(), SecretError> {
+        let _guard = lock_vault(&self.path)?;
+        let mut values = self.load_map_unlocked()?;
+        if let Some(legacy) = self.legacy.as_ref() {
+            let mut first_error = None;
+            for key in keys {
+                if let Err(err) = legacy.delete(profile_id, key) {
+                    first_error.get_or_insert(err);
+                }
+            }
+            // Do not report a successful clear and lazily re-import a stale
+            // entry from the legacy provider on the next credential lookup.
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+        let before = values.len();
+        for key in keys {
+            values.remove(&username(profile_id, key));
+        }
+        if values.len() != before {
+            self.save_map_unlocked(&values)?;
+        }
+        Ok(())
+    }
+
     fn save_map_unlocked(&self, values: &HashMap<String, String>) -> Result<(), SecretError> {
         let key = self
             .get_or_init_master_key(true)?
@@ -329,42 +354,13 @@ impl EnvelopeVaultStore {
             .map_err(|_| SecretError::Vault("failed to serialize envelope vault file".into()))?;
         out.push(b'\n');
 
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
-
-        let mut suffix = [0u8; 8];
-        rand::rng().fill_bytes(&mut suffix);
-        let tmp_name = format!(
-            ".{}.{}.tmp",
-            self.path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("secrets.vault.json"),
-            BASE64
-                .encode(suffix)
-                .replace(['/', '+', '='], "")
-        );
-        let tmp_path = self.path.with_file_name(tmp_name);
-        fs::write(&tmp_path, &out)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        write_vault(&self.path, &out)
     }
 }
 
 impl SecretStore for EnvelopeVaultStore {
     fn set(&self, profile_id: &str, key: &str, value: &str) -> Result<(), SecretError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_vault(&self.path)?;
         let mut values = self.load_map_unlocked()?;
         values.insert(username(profile_id, key), value.to_string());
         self.save_map_unlocked(&values)?;
@@ -375,7 +371,7 @@ impl SecretStore for EnvelopeVaultStore {
     }
 
     fn get(&self, profile_id: &str, key: &str) -> Result<Option<String>, SecretError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_vault(&self.path)?;
         let mut values = self.load_map_unlocked()?;
         let map_key = username(profile_id, key);
         if let Some(val) = values.get(&map_key) {
@@ -394,16 +390,10 @@ impl SecretStore for EnvelopeVaultStore {
     }
 
     fn delete(&self, profile_id: &str, key: &str) -> Result<(), SecretError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.path.exists() {
-            let mut values = self.load_map_unlocked()?;
-            if values.remove(&username(profile_id, key)).is_some() {
-                self.save_map_unlocked(&values)?;
-            }
-        }
-        if let Some(legacy) = self.legacy.as_ref() {
-            let _ = legacy.delete(profile_id, key);
-        }
-        Ok(())
+        self.delete_entries(profile_id, &[key])
+    }
+
+    fn delete_profile_secrets(&self, profile_id: &str) -> Result<(), SecretError> {
+        self.delete_entries(profile_id, &[KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN])
     }
 }

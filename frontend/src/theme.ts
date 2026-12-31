@@ -109,10 +109,9 @@ export async function setThemePreference(preference: ThemePreference) {
   applyThemePreference(preference)
   broadcastThemePreference(preference)
   try {
-    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
     await api('/api/ui-settings', {
-      method: 'PUT',
-      body: JSON.stringify({ ...currentSettings, theme: preference }),
+      method: 'PATCH',
+      body: JSON.stringify({ theme: preference }),
     })
   } catch (error) {
     applyThemePreference(previous)

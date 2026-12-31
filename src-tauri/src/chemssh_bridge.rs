@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use core_config::Profile;
-use core_ssh::fetch_local_identity;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
 
@@ -187,8 +186,9 @@ impl ChemSshBridgeManager {
         &self,
         state: &AppState,
         session: Option<&Arc<ActiveSession>>,
+        presented_token: Option<&str>,
     ) -> ChemSshBridgeCapabilities {
-        let Ok((profile, workspace_root, _)) = resolve_bridge_context(state, session, None).await
+        let Ok((profile, workspace_root, _)) = resolve_bridge_context(state, session, presented_token, None).await
         else {
             return build_capabilities(false, false, false, "", "", false);
         };
@@ -207,6 +207,7 @@ impl ChemSshBridgeManager {
         &self,
         state: &AppState,
         session: Option<&Arc<ActiveSession>>,
+        presented_token: Option<&str>,
         raw_path: &str,
         text_mode: bool,
     ) -> Result<ChemSshBridgeOpenResponse, BridgeHttpError> {
@@ -217,7 +218,7 @@ impl ChemSshBridgeManager {
             ));
         };
         let (profile, workspace_root, allow_outside_root) =
-            resolve_bridge_context(state, Some(sess), Some(raw_path)).await?;
+            resolve_bridge_context(state, Some(sess), presented_token, Some(raw_path)).await?;
 
         if profile.is_local() {
             let local_path = resolve_local_file(raw_path, &workspace_root, allow_outside_root)?;
@@ -669,6 +670,7 @@ pub fn build_capabilities(
 async fn resolve_bridge_context(
     state: &AppState,
     session: Option<&Arc<ActiveSession>>,
+    presented_token: Option<&str>,
     open_path: Option<&str>,
 ) -> Result<(Profile, String, bool), BridgeHttpError> {
     let Some(sess) = session else {
@@ -677,7 +679,7 @@ async fn resolve_bridge_context(
             "chemssh service is not available; start forwarding first",
         ));
     };
-    if !sess.is_forwarding().await {
+    if !sess.is_forwarding().await || !sess.is_ready().await {
         return Err(BridgeHttpError::new(
             503,
             "chemssh service is not available; start forwarding first",
@@ -687,6 +689,9 @@ async fn resolve_bridge_context(
     let profile = sess.profile().clone();
     let cached_ws = clean_bridge_workspace(&profile, &sess.workspace_root().await);
     let require_workspace = open_path.is_some();
+    let config_token = sess.security_token();
+    let presented_token = presented_token.filter(|token| !token.is_empty());
+    let verify_presented_token = presented_token.is_some() && presented_token != config_token;
     let needs_permission = open_path.is_some_and(|path| {
         if profile.is_local() {
             validate_bridge_local_path(path, &cached_ws).is_err()
@@ -694,19 +699,19 @@ async fn resolve_bridge_context(
             validate_bridge_remote_path(path, &cached_ws).is_err()
         }
     });
-    if !cached_ws.is_empty() && !needs_permission {
+    if !cached_ws.is_empty() && !needs_permission && !verify_presented_token {
         return Ok((profile, cached_ws, false));
     }
-    if !require_workspace && !profile.is_local() {
+    if !require_workspace && !profile.is_local() && !verify_presented_token {
         return Ok((profile, String::new(), false));
     }
 
-    let token = sess.security_token().map(str::to_string);
+    // An explicit browser credential may be newer than the stored profile
+    // secret. Authenticate it with this session's actual ChemSSH endpoint.
+    let token = presented_token.or(config_token);
     if profile.is_local() {
         let identity =
-            match fetch_local_identity(&profile.local_host, profile.local_port, token.as_deref())
-                .await
-            {
+            match sess.verify_presented_identity(token).await {
                 Ok(id) => id,
                 Err(err) => {
                     state
@@ -720,11 +725,13 @@ async fn resolve_bridge_context(
                             ),
                         )
                         .await;
-                    if !require_workspace {
-                        return Ok((profile, String::new(), false));
-                    }
-                    if !cached_ws.is_empty() {
-                        return Ok((profile, cached_ws, false));
+                    if !verify_presented_token {
+                        if !require_workspace {
+                            return Ok((profile, String::new(), false));
+                        }
+                        if !cached_ws.is_empty() {
+                            return Ok((profile, cached_ws, false));
+                        }
                     }
                     return Err(BridgeHttpError::new(503, err.to_string()));
                 }
@@ -746,7 +753,7 @@ async fn resolve_bridge_context(
                 "active ChemSSH session changed while reading identity",
             ));
         }
-        sess.set_identity(identity.pid, ws.clone()).await;
+        sess.remember_verified_token(presented_token).await;
         state
             .sessions
             .push_log(
@@ -759,16 +766,9 @@ async fn resolve_bridge_context(
         return Ok((profile, ws, identity.allow_outside_root));
     }
 
-    let Some(conn) = sess.remote_connection() else {
-        return Err(BridgeHttpError::new(
-            503,
-            "active ChemSSH session has no SSH client",
-        ));
-    };
-    let identity = conn
-        .fetch_remote_identity(&profile.remote_host, profile.remote_port, token.as_deref())
+    let identity = sess.verify_presented_identity(token)
         .await
-        .map_err(|err| BridgeHttpError::new(502, err.to_string()))?;
+        .map_err(|err| BridgeHttpError::new(502, err))?;
 
     let ws = clean_remote_path(&identity.workspace_root);
     if ws.is_empty() {
@@ -783,7 +783,7 @@ async fn resolve_bridge_context(
             "active ChemSSH session changed while reading identity",
         ));
     }
-    sess.set_identity(identity.pid, ws.clone()).await;
+    sess.remember_verified_token(presented_token).await;
     state
         .sessions
         .push_log(
@@ -908,17 +908,35 @@ fn resolve_local_file(
     workspace_root: &str,
     allow_outside_root: bool,
 ) -> Result<PathBuf, BridgeHttpError> {
-    let path = Path::new(value.trim());
-    let candidate =
-        if allow_outside_root && path.is_absolute() && Path::new(workspace_root).is_absolute() {
-            lexical_clean_path(path)
+    let path = Path::new(value);
+    let root = Path::new(workspace_root);
+    let outside_allowed = allow_outside_root && path.is_absolute() && root.is_absolute();
+    if !outside_allowed {
+        // Reject obvious escapes and preserve the user-facing error before
+        // resolving the actual target. Do not use the lexical result for I/O:
+        // a symlink followed by '..' has filesystem traversal semantics.
+        validate_bridge_local_path(value, workspace_root)?;
+    }
+
+    let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+    let resolved = candidate.canonicalize().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BridgeHttpError::new(404, "local file not found")
         } else {
-            validate_bridge_local_path(value, workspace_root)?
-        };
-    if !candidate.is_file() {
+            BridgeHttpError::new(403, "could not resolve local file")
+        }
+    })?;
+    if !outside_allowed {
+        let real_root = root.canonicalize()
+            .map_err(|_| BridgeHttpError::new(503, "could not resolve the local workspace"))?;
+        if !resolved.starts_with(&real_root) {
+            return Err(BridgeHttpError::new(403, "local path is outside the active ChemSSH workspace"));
+        }
+    }
+    if !resolved.is_file() {
         return Err(BridgeHttpError::new(404, "local file not found"));
     }
-    Ok(candidate)
+    Ok(resolved)
 }
 
 pub fn validate_bridge_local_path(
@@ -1114,9 +1132,32 @@ mod tests {
             resolve_local_file(&path, &root, false).unwrap_err().status,
             403
         );
-        assert_eq!(resolve_local_file(&path, &root, true).unwrap(), file);
+        assert_eq!(resolve_local_file(&path, &root, true).unwrap(), file.canonicalize().unwrap());
         assert!(resolve_local_file("../input.txt", &root, true).is_err());
         assert!(resolve_local_file(&dir.path().to_string_lossy(), &root, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_open_checks_the_canonical_workspace() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("inside.txt");
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&inside, "inside").unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        symlink(&inside, root.join("inside-link")).unwrap();
+        symlink(&outside, root.join("outside-link")).unwrap();
+        assert_eq!(
+            resolve_local_file("inside-link", root.to_str().unwrap(), false).unwrap(),
+            inside.canonicalize().unwrap(),
+        );
+        assert_eq!(
+            resolve_local_file("outside-link", root.to_str().unwrap(), false).unwrap_err().status,
+            403,
+        );
     }
 
     #[test]

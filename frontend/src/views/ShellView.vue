@@ -169,9 +169,10 @@ import { ElMessage } from 'element-plus'
 import { Close, Connection, Download, Folder, FolderOpened, House, Monitor, Operation, Plus, Refresh, Search, Setting, VideoPlay } from '@element-plus/icons-vue'
 import { api, formatBytes, postJSON } from '../api'
 import { iframeAllowForURL } from '../shellPermissions'
+import { requestFrameDisposal } from '../frameDisposal'
 import {
-  chemsshProfileIDOf, planSessionTabUpdate, recoveredSessionURL, sessionReloadWarning,
-  sessionTargetOf, type SessionReloadCheck, type ShellSessionStatus
+  chemsshProfileIDOf, isSessionPageReady, planSessionRecovery, planSessionTabUpdate, requestSessionRecovery,
+  sameSessionDocument, sessionReloadWarning, sessionTargetOf, type SessionReloadCheck, type ShellSessionStatus
 } from '../shellSessionTabs'
 import { activeWorkSummary, isTauriRuntime } from '../tauriBridge'
 import { t } from '../i18n'
@@ -184,6 +185,8 @@ interface BrowserTab {
   reloadKey: number
   checkingReload?: boolean
   recoveredBlankURL?: string
+  chemsshReady?: boolean
+  recoveredOpenSeq?: number
   // Server name that keeps labelling a ChemSSH tab after its page changes.
   sessionName?: string
   title: string
@@ -225,6 +228,9 @@ let pollInFlight = false
 let disposed = false
 
 const tabFrames = new Map<string, HTMLIFrameElement>()
+const sessionReadyProbeCleanup = new Map<string, () => void>()
+const pendingSessionRecovery = new Map<string, { openSeq: number; cancel: () => void }>()
+const disposingTabIDs = new Set<string>()
 // A page is only addressable once it announces it is ready: booting takes an
 // async settings fetch, so the iframe load event fires before it can answer.
 const readyTabs = new Set<string>()
@@ -242,6 +248,8 @@ function setTabFrame(id: string, element: unknown) {
 }
 
 function forgetTab(id: string) {
+  sessionReadyProbeCleanup.get(id)?.()
+  pendingSessionRecovery.get(id)?.cancel()
   tabFrames.delete(id)
   readyTabs.delete(id)
   pendingSftpProfiles.delete(id)
@@ -401,10 +409,31 @@ function activate(id: string) {
   }
 }
 
-function closeTab(id: string) {
-  const index = tabs.findIndex(tab => tab.id === id)
-  const tab = tabs[index]
+async function prepareFrameRemoval(tab: BrowserTab): Promise<boolean> {
+  const frame = tabFrames.get(tab.id)?.contentWindow
+  const url = new URL(tab.url, window.location.origin)
+  if (!frame || url.origin !== window.location.origin || !['/terminal', '/sftp'].includes(url.pathname)) return true
+  if (disposingTabIDs.has(tab.id)) return false
+  disposingTabIDs.add(tab.id)
+  try {
+    const result = await requestFrameDisposal(frame, url.origin)
+    // Only an uninitialized frame may be unloaded without an acknowledgement.
+    if (result === 'done' || (result === 'no-listener' && !readyTabs.has(tab.id))) return true
+    ElMessage.warning(t('shell.tabCleanupPending'))
+    return false
+  } finally {
+    disposingTabIDs.delete(tab.id)
+  }
+}
+
+async function closeTab(id: string) {
+  const tab = tabs.find(item => item.id === id)
   if (!tab || tab.pinned) return
+  const url = tab.url
+  const key = tab.reloadKey
+  if (!(await prepareFrameRemoval(tab)) || disposed || tab.url !== url || tab.reloadKey !== key) return
+  const index = tabs.findIndex(item => item.id === id)
+  if (index < 0) return
   rememberClosedSessionTab(tab.url)
   const orderIndex = tabOrder.value.indexOf(id)
   const nextActiveID = orderIndex >= 0
@@ -416,11 +445,20 @@ function closeTab(id: string) {
   if (activeID.value === id) activate(nextActiveID)
 }
 
-function navigateTab(id: string, url: string) {
+async function navigateTab(id: string, url: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
-  tab.url = absoluteURL(url)
+  const previousURL = tab.url
+  const nextURL = absoluteURL(url)
+  if (previousURL === nextURL) return
+  const key = tab.reloadKey
+  if (!(await prepareFrameRemoval(tab)) || disposed || tab.url !== previousURL || tab.reloadKey !== key || !tabs.includes(tab)) return
+  sessionReadyProbeCleanup.get(id)?.()
+  pendingSessionRecovery.get(id)?.cancel()
+  tab.url = nextURL
   tab.recoveredBlankURL = undefined
+  tab.chemsshReady = false
+  tab.recoveredOpenSeq = undefined
   readyTabs.delete(id)
   applyTabTitle(tab)
 }
@@ -453,10 +491,15 @@ async function reloadActive() {
       tab.checkingReload = false
     }
   }
+  const key = tab.reloadKey
+  if (!(await prepareFrameRemoval(tab)) || disposed || tab.url !== url || tab.reloadKey !== key || !tabs.includes(tab)) return
   readyTabs.delete(tab.id)
   pendingSftpProfiles.delete(tab.id)
   pendingTerminalProfiles.delete(tab.id)
+  sessionReadyProbeCleanup.get(tab.id)?.()
+  pendingSessionRecovery.get(tab.id)?.cancel()
   tab.recoveredBlankURL = undefined
+  tab.chemsshReady = false
   tab.reloadKey++
 }
 
@@ -469,13 +512,17 @@ async function allowBlankPageRecovery(event: MessageEvent) {
   const url = tab.url
   const profileID = chemsshProfileIDOf(url, window.location.origin)
   if (!profileID || event.origin !== new URL(url).origin || event.data.url !== url) return
+  sessionReadyProbeCleanup.get(tab.id)?.()
+  pendingSessionRecovery.get(tab.id)?.cancel()
+  tab.chemsshReady = false
   const key = tab.reloadKey
   try {
     if (await reloadWarning(profileID)) return
     const status = await api<ShellSessionStatus>('/api/session/status?profile_id=' + encodeURIComponent(profileID))
     if (disposed || tab.url !== url || tab.reloadKey !== key || tab.checkingReload ||
         tab.recoveredBlankURL === url || tabFrames.get(tab.id)?.contentWindow !== event.source) return
-    if (status?.phase !== 'ready' || !status.running || !status.forwarding || status.url !== url) return
+    if (status?.phase !== 'ready' || !status.running || !status.forwarding ||
+        !sameSessionDocument(status.url, url, window.location.origin)) return
     tab.recoveredBlankURL = url
     port.postMessage(true)
   } catch {
@@ -508,7 +555,41 @@ function moveBefore(targetID: string, event?: DragEvent) {
 function syncLoadedURL(id: string) {
   const tab = tabs.find(item => item.id === id)
   if (!tab) return
+  // A browser document load alone says nothing about Vue being mounted.
+  tab.chemsshReady = false
   applyTabTitle(tab)
+
+  // Some WebViews omit the referrer for a custom-scheme parent. Probe via a
+  // one-off reply port, so the child can confirm readiness without using an
+  // unpinned parent origin. This does not authorize any terminal operation.
+  sessionReadyProbeCleanup.get(id)?.()
+  pendingSessionRecovery.get(id)?.cancel()
+  const parentOrigin = window.location.origin
+  const url = tab.url
+  const frame = tabFrames.get(id)?.contentWindow
+  if (!frame || typeof MessageChannel !== 'function' || !chemsshProfileIDOf(url, parentOrigin)) return
+  const targetOrigin = new URL(url).origin
+  if (targetOrigin === 'null' || !isSessionPageReady(url, url, targetOrigin, parentOrigin)) return
+  const key = tab.reloadKey
+  const channel = new MessageChannel()
+  const close = () => {
+    window.clearTimeout(timer)
+    channel.port1.close()
+    if (sessionReadyProbeCleanup.get(id) === close) sessionReadyProbeCleanup.delete(id)
+  }
+  const timer = window.setTimeout(close, 3000)
+  sessionReadyProbeCleanup.set(id, close)
+  channel.port1.onmessage = event => {
+    if (event.data === true && !disposed && tabs.includes(tab) && tab.url === url && tab.reloadKey === key &&
+        tabFrames.get(id)?.contentWindow === frame) tab.chemsshReady = true
+    close()
+  }
+  try {
+    frame.postMessage({ type: 'chemssh-launcher:probe-session-page', url }, targetOrigin, [channel.port2])
+  } catch {
+    channel.port2.close()
+    close()
+  }
 }
 
 function isSftpTabURL(url: string) {
@@ -618,8 +699,10 @@ function focusLauncherTab() {
 }
 
 function rememberClosedSessionTab(url: string) {
-  const finalURL = sessionTargetOf(url, window.location.origin)
-  if (!currentSessionURL.value || finalURL !== currentSessionURL.value) return
+  const origin = window.location.origin
+  const finalURL = sessionTargetOf(url, origin)
+  if (!currentSessionURL.value ||
+      (finalURL !== currentSessionURL.value && !sameSessionDocument(finalURL, currentSessionURL.value, origin))) return
   dismissedSessionURL.value = currentSessionURL.value
   dismissedSessionOpenSeq.value = currentSessionOpenSeq.value
   lastSessionURL.value = currentSessionURL.value
@@ -691,8 +774,28 @@ async function reconcileSessionTabs(active: ShellSessionStatus) {
     const id = chemsshProfileIDOf(tab.url, origin)
     if (!id) continue
     const status = others ? others.statuses[id] : active
-    const target = recoveredSessionURL(tab.url, status, origin)
-    if (target) navigateTab(tab.id, target)
+    const plan = planSessionRecovery(tab, status, origin)
+    if (plan.type === 'navigate') {
+      void navigateTab(tab.id, plan.url)
+    } else if (plan.type === 'resume') {
+      const frame = tabFrames.get(tab.id)?.contentWindow
+      if (!frame) continue
+      if (typeof MessageChannel !== 'function') continue
+      const pending = pendingSessionRecovery.get(tab.id)
+      if (pending && pending.openSeq >= plan.message.openSeq) continue
+      pending?.cancel()
+      const url = tab.url
+      const key = tab.reloadKey
+      const request = { openSeq: plan.message.openSeq, cancel: () => {} }
+      pendingSessionRecovery.set(tab.id, request)
+      request.cancel = requestSessionRecovery(frame, plan, acknowledged => {
+        if (pendingSessionRecovery.get(tab.id) !== request) return
+        pendingSessionRecovery.delete(tab.id)
+        if (!acknowledged || disposed || !tabs.includes(tab) || tab.url !== url || tab.reloadKey !== key ||
+            tabFrames.get(tab.id)?.contentWindow !== frame || !tab.chemsshReady) return
+        tab.recoveredOpenSeq = Math.max(tab.recoveredOpenSeq ?? 0, request.openSeq)
+      })
+    }
   }
 }
 
@@ -924,6 +1027,14 @@ async function startLauncherUpdate() {
 }
 
 function handleWindowMessage(event: MessageEvent) {
+  if (event.data?.type === 'chemssh-launcher:session-page-ready') {
+    const tab = tabs.find(item => tabFrames.get(item.id)?.contentWindow === event.source)
+    if (tab && isSessionPageReady(tab.url, event.data.url, event.origin, window.location.origin)) {
+      sessionReadyProbeCleanup.get(tab.id)?.()
+      tab.chemsshReady = true
+    }
+    return
+  }
   if (event.data?.type === 'chemssh-launcher:blank-page') {
     void allowBlankPageRecovery(event)
     return
@@ -1216,6 +1327,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  for (const cleanup of sessionReadyProbeCleanup.values()) cleanup()
+  for (const pending of pendingSessionRecovery.values()) pending.cancel()
   if (unlistenReloadShortcut) {
     unlistenReloadShortcut()
     unlistenReloadShortcut = null

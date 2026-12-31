@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -7,11 +8,12 @@ use std::time::Duration;
 use core_config::{proxy_env_pairs, Profile, ProfileStore};
 use core_secret::{SecretStore, KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN};
 use core_session::{
-    check_port_available, probe_once, suggest_free_ports, wait_for_url_with_options, HealthOptions,
+    check_port_available, probe_once, redact_health_url, suggest_free_ports, wait_for_url_with_options, HealthOptions,
 };
 use core_ssh::{
-    assemble_local_command, fetch_local_identity, port_warning, remove_proxy_bridge,
-    write_proxy_bridge, ChemSshIdentity, HostKeyPolicy, KnownHostsVerifier, LocalTunnel,
+    assemble_local_command, fetch_local_control_identity, fetch_local_identity, fetch_owned_local_identity, local_proxy_reachable, stop_owned_local_instance,
+    port_warning, remove_proxy_bridge, write_proxy_bridge, CheckPortResult, ChemSshIdentity, ConnectionProof,
+    HostKeyPolicy, KnownHostsVerifier, LocalControlIdentity, LocalTunnel,
     ReverseProxyChannel, SshConnection, SshCredentials, SshError,
 };
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -131,7 +133,7 @@ pub(crate) fn profile_proxy_slug(profile: &Profile) -> String {
 pub(crate) fn profile_proxy_prefix(profile: &Profile) -> String {
     format!(
         "/{}/chemssh",
-        encode_path_segment(&profile_proxy_slug(profile))
+        encode_path_segment(&profile.id)
     )
 }
 
@@ -161,6 +163,10 @@ pub(crate) fn session_proxy_url(proxy_base_url: &str, profile: &Profile, open_se
     raw.push(sep);
     raw.push_str("profile_id=");
     raw.push_str(&encode_path_segment(&profile.id));
+    raw.push('&');
+    raw.push_str(crate::chemssh_proxy::AUTH_SCOPE_QUERY);
+    raw.push('=');
+    raw.push_str(&crate::chemssh_proxy::profile_auth_scope(profile));
     if open_seq > 0 {
         raw.push_str("&launcher_open_seq=");
         raw.push_str(&open_seq.to_string());
@@ -172,14 +178,8 @@ pub(crate) fn profile_proxy_slug_from_path(path: &str) -> Option<String> {
     let trimmed = path.trim_start_matches('/');
     let mut parts = trimmed.split('/');
     let first = parts.next().unwrap_or("");
-    let second = parts.next().unwrap_or("");
-    if first.is_empty() || second.is_empty() {
+    if first.is_empty() || parts.next() != Some("chemssh") {
         return None;
-    }
-    match first {
-        "api" | "assets" | "launcher-logs" | "shell" | "sftp" | "static" | "terminal"
-        | "chemssh" | "chemssh-wait" => return None,
-        _ => {}
     }
     let decoded = percent_decode_str(first).decode_utf8().ok()?;
     let slug = decoded.trim();
@@ -206,6 +206,16 @@ pub(crate) enum SessionBackend {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct SessionAuthentication {
+    // Owner proof applies to a specific discovered instance, not just the profile.
+    verified_pid: Option<u32>,
+    local_control_host: Option<String>,
+    dial_address: Option<SocketAddr>,
+    proof: Option<ConnectionProof>,
+    interactive_token: Option<String>,
+}
+
 pub(crate) struct ActiveSession {
     pub(crate) profile_id: String,
     pub(crate) profile_name: String,
@@ -214,6 +224,8 @@ pub(crate) struct ActiveSession {
     pub(crate) stop_requested: AtomicBool,
     pub(crate) remote_pid: Mutex<u32>,
     pub(crate) workspace_root: Mutex<String>,
+    pub(crate) expected_workspace_root: Mutex<Option<String>>,
+    pub(crate) authentication: Mutex<SessionAuthentication>,
 }
 
 impl ActiveSession {
@@ -229,6 +241,117 @@ impl ActiveSession {
         match &self.backend {
             SessionBackend::Remote { security_token, .. }
             | SessionBackend::Local { security_token, .. } => security_token.as_deref(),
+        }
+    }
+
+    pub(crate) async fn local_target_host(&self) -> String {
+        self.authentication.lock().await.local_control_host.clone()
+            .unwrap_or_else(|| self.profile().local_host.clone())
+    }
+
+    async fn select_remote_dial(&self, dial: SocketAddr) -> bool {
+        if self.profile().is_local() || dial.port() != self.profile().remote_port {
+            return false;
+        }
+        let mut auth = self.authentication.lock().await;
+        if auth.dial_address.is_some_and(|existing| existing != dial) { return false; }
+        auth.dial_address = Some(dial);
+        true
+    }
+
+    async fn remote_target(&self) -> (String, u16) {
+        self.authentication.lock().await.dial_address
+            .map(|address| (address.ip().to_string(), address.port()))
+            .unwrap_or_else(|| (self.profile().remote_host.clone(), self.profile().remote_port))
+    }
+
+    pub(crate) async fn connection_proof(&self) -> Option<ConnectionProof> {
+        self.authentication.lock().await.proof.clone()
+    }
+
+    pub(crate) async fn pin_owner(
+        &self, pid: u32, workspace: &str, proof: ConnectionProof,
+    ) -> bool {
+        let mut expected = self.expected_workspace_root.lock().await;
+        let mut auth = self.authentication.lock().await;
+        let bound_pid = self.remote_pid.lock().await;
+        let bound_workspace = self.workspace_root.lock().await;
+        if pid == 0 || workspace.is_empty()
+            || expected.as_deref().is_some_and(|root| root != workspace)
+            || auth.verified_pid.is_some_and(|existing| existing != pid)
+            || auth.dial_address.is_some_and(|existing| existing != proof.dial_address)
+            || auth.proof.as_ref().is_some_and(|existing| existing != &proof)
+            || (*bound_pid != 0 && *bound_pid != pid)
+            || (!bound_workspace.is_empty() && bound_workspace.as_str() != workspace)
+        {
+            return false;
+        }
+        *expected = Some(workspace.into());
+        auth.verified_pid = Some(pid);
+        if self.profile().is_local() {
+            auth.local_control_host = Some(proof.dial_address.ip().to_string());
+        }
+        auth.dial_address = Some(proof.dial_address);
+        auth.proof = Some(proof);
+        true
+    }
+
+    async fn verified_pid(&self) -> Option<u32> {
+        self.authentication.lock().await.verified_pid
+    }
+
+    async fn effective_stop_token(&self) -> Option<String> {
+        self.authentication.lock().await.interactive_token.clone()
+            .or_else(|| self.security_token().map(str::to_owned))
+    }
+
+    pub(crate) async fn remember_verified_token(&self, token: Option<&str>) {
+        if let Some(token) = token.filter(|token| Some(*token) != self.security_token()) {
+            self.authentication.lock().await.interactive_token = Some(token.to_owned());
+        }
+    }
+
+    pub(crate) async fn verify_presented_identity(&self, token: Option<&str>) -> Result<ChemSshIdentity, String> {
+        self.check_presented_identity(token).await.map_err(|err| err.to_string())
+    }
+
+    async fn check_presented_identity(&self, token: Option<&str>) -> Result<ChemSshIdentity, SshError> {
+        let profile = self.profile();
+        let proof = self.connection_proof().await;
+        if token.is_some() && proof.is_none() {
+            return Err(SshError::Protocol("ChemSSH owner proof unavailable; no token was sent. Upgrade the ChemSSH server and reconnect this profile.".into()));
+        }
+        let result = if let Some(proof) = proof.as_ref() {
+            if profile.is_local() {
+                fetch_owned_local_identity(proof, token).await
+            } else {
+                self.remote_connection().ok_or_else(|| SshError::Tunnel("no active SSH connection".into()))?
+                    .fetch_owned_remote_identity(proof, token).await
+            }
+        } else if profile.is_local() {
+            fetch_local_identity(&self.local_target_host().await, profile.local_port, None).await
+        } else {
+            let (host, port) = self.remote_target().await;
+            self.remote_connection().ok_or_else(|| SshError::Tunnel("no active SSH connection".into()))?
+                .fetch_remote_identity(&host, port, None).await
+        };
+        let identity = result?;
+        if !self.bind_identity(identity.pid, identity.workspace_root.clone()).await {
+            return Err(SshError::Protocol("ChemSSH process or workspace changed".into()));
+        }
+        Ok(identity)
+    }
+
+    pub(crate) async fn cache_authenticated_browser_token(&self, token: &str) {
+        if self.stop_requested.load(Ordering::SeqCst)
+            || self.effective_stop_token().await.as_deref() == Some(token)
+        {
+            return;
+        }
+        if self.verify_presented_identity(Some(token)).await.is_ok()
+            && !self.stop_requested.load(Ordering::SeqCst)
+        {
+            self.remember_verified_token(Some(token)).await;
         }
     }
 
@@ -251,10 +374,28 @@ impl ActiveSession {
         self.workspace_root.lock().await.clone()
     }
 
-    pub(crate) async fn set_identity(&self, pid: u32, workspace_root: String) {
-        *self.remote_pid.lock().await = pid;
-        *self.workspace_root.lock().await = workspace_root;
+    pub(crate) async fn bind_identity(&self, pid: u32, workspace: String) -> bool {
+        let expected = self.expected_workspace_root.lock().await;
+        if let Some(root) = expected.as_ref() {
+            if *root != workspace {
+                return false;
+            }
+        }
+        let verified_pid = self.verified_pid().await;
+        let mut bound_pid = self.remote_pid.lock().await;
+        let mut bound_workspace = self.workspace_root.lock().await;
+        if pid == 0 || workspace.is_empty() || verified_pid.is_some_and(|owner| owner != pid)
+            || (*bound_pid != 0 && *bound_pid != pid)
+            || (!bound_workspace.is_empty() && *bound_workspace != workspace)
+        {
+            return false;
+        }
+        *bound_pid = pid;
+        *bound_workspace = workspace;
+        true
     }
+
+
 }
 
 #[derive(Default)]
@@ -352,6 +493,19 @@ impl SessionManager {
             .map_err(|_| "another operation is in progress".to_string())?;
         if self.shutting_down.load(Ordering::SeqCst) || self.is_profile_running(profile_id).await {
             return Err("stop the active ChemSSH session before installing".into());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn lock_for_profile_connection(
+        &self,
+        profile_id: &str,
+    ) -> Result<OwnedMutexGuard<()>, String> {
+        let op = self.operation(profile_id).await;
+        let guard = op.gate.clone().try_lock_owned()
+            .map_err(|_| "another profile operation is in progress".to_string())?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("application is closing".into());
         }
         Ok(guard)
     }
@@ -518,49 +672,50 @@ impl SessionManager {
         referer: Option<&str>,
     ) -> Option<Arc<ActiveSession>> {
         let sessions = self.sessions.lock().await.clone();
-        let active_id = self.active_profile_id.lock().await.clone();
-
+        let mut selected = None::<Arc<ActiveSession>>;
+        let mut select = |candidate: Option<Arc<ActiveSession>>| -> Option<()> {
+            let candidate = candidate?;
+            if selected.as_ref().is_some_and(|old| old.profile_id != candidate.profile_id) {
+                return None;
+            }
+            selected = Some(candidate);
+            Some(())
+        };
         if let Some(pid) = query_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(found) = sessions.get(pid) {
-                return Some(Arc::clone(found));
-            }
+            select(sessions.get(pid).cloned())?;
         }
-
         if let Some(slug) = profile_proxy_slug_from_path(req_path) {
-            if let Some(found) = match_session_by_slug(&sessions, &slug) {
-                return Some(found);
-            }
+            select(match_session_by_slug(&sessions, &slug))?;
         }
-
-        if let Some(ref_val) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref_val) = referer {
             if let Ok(parsed) = Url::parse(ref_val) {
                 for (k, v) in parsed.query_pairs() {
                     if k == "profile_id" && !v.trim().is_empty() {
-                        if let Some(found) = sessions.get(v.trim()) {
-                            return Some(Arc::clone(found));
-                        }
+                        select(sessions.get(v.trim()).cloned())?;
                     }
                 }
                 if let Some(slug) = profile_proxy_slug_from_path(parsed.path()) {
-                    if let Some(found) = match_session_by_slug(&sessions, &slug) {
-                        return Some(found);
-                    }
+                    select(match_session_by_slug(&sessions, &slug))?;
                 }
             }
         }
-
-        if let Some(id) = active_id {
-            if let Some(found) = sessions.get(&id) {
-                return Some(Arc::clone(found));
-            }
+        if selected.is_some() {
+            return selected;
         }
 
+        // Bare routes from older pages may lack identifiers. Never send an
+        // unscoped request (possibly containing credentials) to a guessed
+        // profile when more than one forwarding session exists.
+        let mut eligible = None;
         for session in sessions.values() {
             if session.is_forwarding().await {
-                return Some(Arc::clone(session));
+                if eligible.is_some() {
+                    return None;
+                }
+                eligible = Some(Arc::clone(session));
             }
         }
-        None
+        eligible
     }
 
     pub async fn all_statuses(&self) -> Vec<SessionStatus> {
@@ -657,24 +812,30 @@ fn match_session_by_slug(
     sessions: &HashMap<String, Arc<ActiveSession>>,
     slug: &str,
 ) -> Option<Arc<ActiveSession>> {
-    sessions
-        .values()
-        .find(|s| {
-            profile_proxy_slug(s.profile()).eq_ignore_ascii_case(slug) || s.profile_id == slug
-        })
-        .cloned()
+    if let Some(found) = sessions.get(slug) {
+        return Some(Arc::clone(found));
+    }
+    // Legacy name prefixes are supported only when unambiguous.
+    let mut matches = sessions.values().filter(|session| {
+        profile_proxy_slug(session.profile()).eq_ignore_ascii_case(slug)
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then(|| Arc::clone(found))
 }
 
 pub(crate) fn load_ssh_credentials_from(
     secrets: &dyn SecretStore,
     profile: &Profile,
 ) -> Result<SshCredentials, String> {
-    let password = secrets
-        .get(&profile.id, KEY_PASSWORD)
-        .map_err(|e| e.to_string())?;
-    let private_key_passphrase = secrets
-        .get(&profile.id, KEY_PRIVATE_PASSPHRASE)
-        .map_err(|e| e.to_string())?;
+    let load = |enabled, key| {
+        if enabled {
+            secrets.get(&profile.id, key).map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
+    };
+    let password = load(profile.has_password, KEY_PASSWORD)?;
+    let private_key_passphrase = load(profile.has_private_key_passphrase, KEY_PRIVATE_PASSPHRASE)?;
     Ok(SshCredentials {
         password,
         private_key_passphrase,
@@ -704,29 +865,24 @@ fn load_security_token(state: &AppState, profile: &Profile) -> Result<Option<Str
     Ok(token)
 }
 
-fn build_health_check_target(
-    profile: &Profile,
-    security_token: Option<&str>,
-) -> (String, HealthOptions) {
-    let base_url = profile.health_url();
-    let mut opts = HealthOptions::default();
-
-    let Some(token) = security_token.map(str::trim).filter(|t| !t.is_empty()) else {
-        return (base_url, opts);
-    };
-
-    opts.headers
-        .push(("X-ChemSSH-Token".into(), token.to_string()));
-    opts.reject_statuses
-        .insert(401, "security token rejected (HTTP 401)".into());
-    opts.reject_statuses
-        .insert(403, "security token rejected (HTTP 403)".into());
-
-    if let Ok(mut parsed) = Url::parse(&base_url) {
-        parsed.query_pairs_mut().append_pair("token", token);
-        return (parsed.to_string(), opts);
-    }
-    (base_url, opts)
+fn build_health_check_target(profile: &Profile) -> (String, HealthOptions) {
+    // Health is a reachability hint, never a place to send a credential.
+    // Preserve non-auth query parameters of custom health paths.
+    let raw = profile.health_url();
+    let url = Url::parse(&raw).map(|mut url| {
+        let pairs: Vec<_> = url.query_pairs()
+            .filter(|(key, _)| !matches!(key.as_ref(), "token" | "access_token" | "chemssh_token"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+        url.to_string()
+    }).unwrap_or(raw);
+    (url, HealthOptions::default())
 }
 
 #[tauri::command]
@@ -736,6 +892,8 @@ pub async fn test_profile_connection(
     host_key_policy: Option<HostKeyPolicy>,
 ) -> Result<ConnectionTestResult, String> {
     let profile = state.profiles.get(&profile_id).map_err(|e| e.to_string())?;
+    let profile_gate = state.sessions.lock_for_profile_connection(&profile.id).await?;
+    let profile = state.profiles.get(&profile.id).map_err(|e| e.to_string())?;
     if profile.is_local() {
         return Ok(ConnectionTestResult {
             ok: true,
@@ -743,6 +901,7 @@ pub async fn test_profile_connection(
         });
     }
     let creds = load_ssh_credentials(&state, &profile)?;
+    drop(profile_gate);
     let verifier = KnownHostsVerifier::new(
         &state.known_hosts_path,
         &profile.ssh_host,
@@ -781,6 +940,8 @@ pub async fn start_session(
     if state.sessions.shutting_down.load(Ordering::SeqCst) {
         return Err("application is closing".into());
     }
+    let profile = state.profiles.get(&profile.id).map_err(|e| e.to_string())?;
+    profile.validate().map_err(|e| e.to_string())?;
     let existing = state
         .sessions
         .sessions
@@ -801,7 +962,16 @@ pub async fn start_session(
                 state.sessions.activate(&profile.id).await;
                 return Ok(snapshot);
             }
-            if should_reconnect_failed_remote_session(profile.is_local(), &snapshot) {
+            let paused_disconnected = if snapshot.phase == "paused" {
+                if let Some(conn) = session.remote_connection() {
+                    !conn.probe_alive(SSH_LIVENESS_TIMEOUT).await
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_reconnect_failed_remote_session(profile.is_local(), &snapshot) || paused_disconnected {
                 state
                     .sessions
                     .push_log(
@@ -938,12 +1108,13 @@ async fn resume_or_reuse_session(
         return Ok(st);
     };
 
+    let (remote_host, remote_port) = session.remote_target().await;
     let new_tunnel = connection
         .start_local_tunnel(
             &profile.local_host,
             profile.local_port,
-            profile.remote_host.clone(),
-            profile.remote_port,
+            remote_host,
+            remote_port,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1001,6 +1172,12 @@ async fn resume_or_reuse_session(
         local_proxy_update = Some(lps);
     }
 
+    for warning in &extra_warnings {
+        state.sessions.push_log(
+            &profile.id, &profile.name, &state.launcher_logs, format!("[warn] {warning}"),
+        ).await;
+    }
+
     let snapshot = {
         let mut st = session.status.lock().await;
         prepare_health_attempt(&mut st, state, profile);
@@ -1034,6 +1211,55 @@ async fn resume_or_reuse_session(
     Ok(snapshot)
 }
 
+fn is_verified_auth_challenge(error: &SshError) -> bool {
+    matches!(error, SshError::IdentityHttpStatus { status: 401 | 403, owner_verified: true })
+}
+
+fn proof_backed_identity_is_reachable(result: Result<ChemSshIdentity, SshError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => is_verified_auth_challenge(&error),
+    }
+}
+
+async fn inspect_local_endpoint(
+    profile: &Profile,
+    token: Option<&str>,
+) -> Result<(Option<ChemSshIdentity>, Option<LocalControlIdentity>), String> {
+    let owned = fetch_local_control_identity(&profile.local_host, profile.local_port).await;
+    let host = owned.as_ref().map(|proof| proof.dial_address.ip().to_string())
+        .unwrap_or_else(|| profile.local_host.clone());
+    // A successful health probe, OR an unauthenticated identity document,
+    // never grants the HTTP listener access to the stored secret.
+    let proof = owned.as_ref().and_then(|owner| owner.proof.as_ref());
+    let identity = match proof {
+        Some(proof) => fetch_owned_local_identity(proof, token).await,
+        None => fetch_local_identity(&host, profile.local_port, None).await,
+    };
+    match identity {
+        Ok(identity) if !identity.workspace_root.is_empty() => {
+            if owned.as_ref().is_some_and(|proof| {
+                proof.pid != identity.pid || proof.workspace_root != identity.workspace_root
+            }) {
+                return Err("local ChemSSH identity does not match the owner-only endpoint".into());
+            }
+            if token.is_some() && proof.is_none() {
+                return Err("refusing to send the configured token: local ChemSSH ownership could not be verified".into());
+            }
+            Ok((Some(identity), owned))
+        }
+        Err(error)
+            if is_verified_auth_challenge(&error) && token.is_none()
+                && owned.as_ref().is_some_and(|owner| owner.auth_required) =>
+        {
+            // Publish the login page, but no authenticated identity/bridge yet.
+            Ok((None, owned))
+        }
+        Err(err) => Err(err.to_string()),
+        Ok(_) => Err("local ChemSSH identity did not provide a workspace".into()),
+    }
+}
+
 async fn start_local_session(
     state: &AppState,
     profile: Profile,
@@ -1050,8 +1276,6 @@ async fn start_local_session(
         )
         .await;
     let browser_url = profile.browser_url();
-    let (health_url, health_opts) = build_health_check_target(&profile, security_token.as_deref());
-
     let mut warnings = profile.warnings();
     if let Some(pw) = port_warning(&profile) {
         warnings.push(pw);
@@ -1067,20 +1291,24 @@ async fn start_local_session(
         )
         .await;
 
-    // Probe first for 700ms so an already-running local ChemSSH server is reused cleanly.
-    let healthy = tokio::select! {
+    // An arbitrary HTTP 200/404 (including a custom health URL) cannot
+    // identify the service already occupying the configured endpoint.
+    let verified = tokio::select! {
         biased;
         _ = cancel.changed() => return Err("session start canceled".into()),
-        res = probe_once(&health_url, LOCAL_PROBE_TIMEOUT, &health_opts) => res.is_ok(),
+        result = tokio::time::timeout(
+            LOCAL_PROBE_TIMEOUT + LOCAL_PROBE_TIMEOUT,
+            inspect_local_endpoint(&profile, security_token.as_deref()),
+        ) => result.ok().and_then(Result::ok),
     };
-    if healthy {
+    if let Some((identity, proof)) = verified {
         state
             .sessions
             .push_log(
                 &profile.id,
                 &profile.name,
                 &state.launcher_logs,
-                format!("[session] local ChemSSH already healthy at {browser_url}; reusing existing service"),
+                format!("[session] local ChemSSH already healthy at {}; reusing existing service", redact_health_url(&browser_url)),
             )
             .await;
 
@@ -1114,7 +1342,21 @@ async fn start_local_session(
             stop_requested: AtomicBool::new(false),
             remote_pid: Mutex::new(0),
             workspace_root: Mutex::new(String::new()),
+            expected_workspace_root: Mutex::new(None),
+            authentication: Mutex::new(SessionAuthentication::default()),
         });
+        if let Some(owner) = proof {
+            if let Some(proof) = owner.proof {
+                if !active.pin_owner(owner.pid, &owner.workspace_root, proof).await {
+                    return Err("local ChemSSH ownership changed".into());
+                }
+            }
+        }
+        if let Some(identity) = identity {
+            if !active.bind_identity(identity.pid, identity.workspace_root).await {
+                return Err("local ChemSSH identity changed".into());
+            }
+        }
         state
             .sessions
             .sessions
@@ -1122,12 +1364,6 @@ async fn start_local_session(
             .await
             .insert(profile.id.clone(), Arc::clone(&active));
         state.sessions.activate(&profile.id).await;
-        tokio::spawn(refresh_session_identity_and_warm_bridge(
-            state.clone(),
-            Arc::clone(&active),
-            profile,
-            security_token,
-        ));
         spawn_liveness_monitor(state.clone(), active);
         return Ok(ready_status);
     }
@@ -1230,6 +1466,8 @@ async fn start_local_session(
         stop_requested: AtomicBool::new(false),
         remote_pid: Mutex::new(0),
         workspace_root: Mutex::new(String::new()),
+            expected_workspace_root: Mutex::new(None),
+            authentication: Mutex::new(SessionAuthentication::default()),
     });
 
     for w in &warnings {
@@ -1486,6 +1724,8 @@ async fn start_remote_session(
         stop_requested: AtomicBool::new(false),
         remote_pid: Mutex::new(0),
         workspace_root: Mutex::new(String::new()),
+            expected_workspace_root: Mutex::new(None),
+            authentication: Mutex::new(SessionAuthentication::default()),
     });
 
     for w in &warnings {
@@ -1621,75 +1861,22 @@ async fn finish_remote_startup(
         return;
     }
 
-    // Probe remote port with `--check-port` before starting a new remote ChemSSH instance.
-    let mut reusable_remote = false;
+    // Only the checked endpoint/workspace may be considered for reuse.
+    // Never carry on after a failed or unrecognized port probe.
     let result = tokio::select! {
         biased;
         _ = cancel.changed() => return,
         result = connection.run_check_port_command(&profile, &proxy_env) => result,
     };
-    match result {
-        Ok(check) if check.reusable => {
-            reusable_remote = true;
-            sessions
-                .push_log(
-                    &profile.id,
-                    &profile.name,
-                    &logs,
-                    "remote ChemSSH is reusable; starting tunnel without launching another server",
-                )
-                .await;
-        }
-        Ok(check) if check.port_in_use => {
-            // Rust `chemssh --check-port` reports JSON `{"in_use": true}` without verifying identity;
-            // confirm via `/api/system/identity` before reusing, and fail startup if unverified so an
-            // unrelated HTTP service cannot cause a false-ready health check.
-            let identity_res = connection
-                .fetch_remote_identity(
-                    &profile.remote_host,
-                    profile.remote_port,
-                    security_token.as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string());
-            match decide_occupied_port_outcome(
-                &profile.remote_host,
-                profile.remote_port,
-                identity_res,
-            ) {
-                OccupiedPortOutcome::Reuse(log_line) => {
-                    reusable_remote = true;
-                    sessions
-                        .push_log(&profile.id, &profile.name, &logs, log_line)
-                        .await;
-                }
-                OccupiedPortOutcome::Fail(err_msg) => {
-                    if !check.output.is_empty() {
-                        sessions
-                            .push_log(
-                                &profile.id,
-                                &profile.name,
-                                &logs,
-                                format!("[check-port] {}", check.output),
-                            )
-                            .await;
-                    }
-                    fail_remote_startup(&active, &state, err_msg).await;
+    let reusable_remote = match result {
+        Ok(CheckPortResult::Available { workspace_root, dial_address }) => {
+            if let Some(dial) = dial_address {
+                if !active.select_remote_dial(dial).await {
+                    fail_remote_startup(&active, &state, "remote check address conflicts with the profile".into()).await;
                     return;
                 }
             }
-        }
-        Ok(check) if !check.output.is_empty() => {
-            sessions
-                .push_log(
-                    &profile.id,
-                    &profile.name,
-                    &logs,
-                    format!("[check-port] {}", check.output),
-                )
-                .await;
-        }
-        Ok(_) => {
+            *active.expected_workspace_root.lock().await = workspace_root;
             sessions
                 .push_log(
                     &profile.id,
@@ -1698,28 +1885,64 @@ async fn finish_remote_startup(
                     "remote ChemSSH port is available; starting configured command",
                 )
                 .await;
+            false
+        }
+        Ok(CheckPortResult::Reusable { workspace_root, verified_pid, proof }) => {
+            *active.expected_workspace_root.lock().await = Some(workspace_root.clone());
+            if let Some((pid, proof)) = verified_pid.zip(proof) {
+                if !active.pin_owner(pid, &workspace_root, proof).await {
+                    fail_remote_startup(&active, &state, "remote ChemSSH owner proof changed".into()).await;
+                    return;
+                }
+            }
+            let identity = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                result = active.check_presented_identity(security_token.as_deref()) => result,
+            };
+            match identity {
+                Ok(id) => {
+                    sessions.push_log(&profile.id, &profile.name, &logs,
+                        format!("verified reusable remote ChemSSH pid {}; opening tunnel", id.pid)).await;
+                    true
+                }
+                Err(ref err) if security_token.is_none() && is_verified_auth_challenge(err) => {
+                    sessions.push_log(&profile.id, &profile.name, &logs,
+                        "verified remote endpoint is waiting for interactive authentication").await;
+                    true
+                }
+                Err(err) => {
+                    finish_failed_session_locked(
+                        &state, &active,
+                        format!("refusing to reuse remote port {}: {err}", profile.remote_port),
+                    ).await;
+                    return;
+                }
+            }
+        }
+        Ok(CheckPortResult::Rejected | CheckPortResult::OccupiedVerified { .. }) => {
+            finish_failed_session_locked(
+                &state, &active,
+                format!("remote port check for {} rejected startup; check the workspace, port and installed ChemSSH version", profile.remote_port),
+            ).await;
+            return;
         }
         Err(err) => {
-            sessions
-                .push_log(
-                    &profile.id,
-                    &profile.name,
-                    &logs,
-                    format!("[check-port] skipped: {err}"),
-                )
-                .await;
+            fail_remote_startup(&active, &state, format!("remote port check failed: {err}")).await;
+            return;
         }
-    }
+    };
     if cancel.has_changed().unwrap_or(true) || active.stop_requested.load(Ordering::SeqCst) {
         return;
     }
 
+    let (remote_host, remote_port) = active.remote_target().await;
     match connection
         .start_local_tunnel(
             &profile.local_host,
             profile.local_port,
-            profile.remote_host.clone(),
-            profile.remote_port,
+            remote_host,
+            remote_port,
         )
         .await
     {
@@ -1734,7 +1957,7 @@ async fn finish_remote_startup(
                     &profile.id,
                     &profile.name,
                     &logs,
-                    format!("starting {} at {}", profile.name, profile.browser_url()),
+                    format!("starting {} at {}", profile.name, redact_health_url(&profile.browser_url())),
                 )
                 .await;
         }
@@ -1861,6 +2084,59 @@ fn is_current_health_attempt(status: &SessionStatus, seq: u64) -> bool {
         && status.open_seq == seq
 }
 
+async fn remote_proxy_env(session: &ActiveSession) -> Vec<core_config::EnvPair> {
+    let proxy_url = session.status.lock().await.local_proxy.proxy_url.clone();
+    proxy_url.map(|url| proxy_env_pairs(&url, &session.profile().local_proxy.no_proxy))
+        .unwrap_or_default()
+}
+
+async fn remote_owner(session: &ActiveSession) -> Option<(String, u32, ConnectionProof)> {
+    let profile = session.profile();
+    let connection = session.remote_connection()?;
+    let proxy_env = remote_proxy_env(session).await;
+    match connection.run_check_port_command(profile, &proxy_env).await {
+        Ok(CheckPortResult::Reusable { workspace_root, verified_pid: Some(pid), proof: Some(proof) })
+        | Ok(CheckPortResult::OccupiedVerified { workspace_root, verified_pid: pid, proof: Some(proof) }) =>
+            Some((workspace_root, pid, proof)),
+        _ => None,
+    }
+}
+
+async fn confirm_ready_identity(session: &ActiveSession, token: Option<&str>) -> Result<(), String> {
+    let profile = session.profile();
+    if profile.is_local() {
+        let (identity, owner) = inspect_local_endpoint(profile, token).await?;
+        if let Some(owner) = owner {
+            if let Some(proof) = owner.proof {
+                if !session.pin_owner(owner.pid, &owner.workspace_root, proof).await {
+                    return Err("ready local endpoint returned a different ChemSSH process or workspace".into());
+                }
+            }
+        }
+        return if let Some(identity) = identity {
+            session.bind_identity(identity.pid, identity.workspace_root).await.then_some(())
+                .ok_or_else(|| "ready local endpoint returned a different ChemSSH process or workspace".into())
+        } else {
+            Ok(())
+        };
+    }
+
+    // Always capture a new server's proof, even for a tokenless profile, so
+    // identity checks and later stop cannot rely on unauthenticated HTTP.
+    if session.connection_proof().await.is_none() {
+        if let Some((workspace, pid, proof)) = remote_owner(session).await {
+            if !session.pin_owner(pid, &workspace, proof).await {
+                return Err("ready remote endpoint returned a different ChemSSH process or workspace".into());
+            }
+        }
+    }
+    match session.check_presented_identity(token).await {
+        Ok(_) => Ok(()),
+        Err(ref err) if token.is_none() && is_verified_auth_challenge(err) => Ok(()),
+        Err(err) => Err(format!("ChemSSH health endpoint is not verified: {err}")),
+    }
+}
+
 fn spawn_health_check_task(
     state: AppState,
     session: Arc<ActiveSession>,
@@ -1871,12 +2147,20 @@ fn spawn_health_check_task(
     tokio::spawn(async move {
         let op = state.sessions.operation(&profile.id).await;
         let mut cancel = op.cancel_start.subscribe();
-        let (health_url, health_opts) =
-            build_health_check_target(&profile, security_token.as_deref());
+        // Reachability is only a readiness hint, and never carries credentials.
+        let (health_url, health_opts) = build_health_check_target(&profile);
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => return,
             res = wait_for_url_with_options(&health_url, HEALTH_TIMEOUT, HEALTH_INTERVAL, &health_opts) => res,
+        };
+        let result = match result {
+            Err(err) => Err(err.to_string()),
+            Ok(()) => tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                result = confirm_ready_identity(&session, security_token.as_deref()) => result,
+            },
         };
         let guard = op.gate.lock().await;
         if session.stop_requested.load(Ordering::SeqCst)
@@ -1900,7 +2184,7 @@ fn spawn_health_check_task(
                         &profile.id,
                         &profile.name,
                         &state.launcher_logs,
-                        format!("[session] ready at {}", profile.health_url()),
+                        format!("[session] ready at {}", redact_health_url(&profile.health_url())),
                     )
                     .await;
                 drop(guard);
@@ -1944,6 +2228,9 @@ async fn finish_failed_session(state: &AppState, session: &Arc<ActiveSession>, m
 }
 
 fn spawn_remote_session_reconnect(state: AppState, session: Arc<ActiveSession>) {
+    if session.profile().is_local() {
+        return;
+    }
     tokio::spawn(async move {
         let mut attempt = 1u32;
         loop {
@@ -1964,6 +2251,13 @@ fn spawn_remote_session_reconnect(state: AppState, session: Arc<ActiveSession>) 
             let Ok(guard) = op.gate.clone().try_lock_owned() else {
                 continue;
             };
+            if !state.sessions.is_same_session(&session).await
+                || !state.profiles.get(&session.profile_id).is_ok_and(|current| {
+                    current == *session.profile()
+                })
+            {
+                return;
+            }
             let profile = session.profile().clone();
             let security_token = session.security_token().map(str::to_owned);
             state
@@ -2045,6 +2339,11 @@ fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
             {
                 return;
             }
+            reconcile_reverse_proxy(&state, &session).await;
+            if session.status.lock().await.phase == "paused" {
+                failures = 0;
+                continue;
+            }
             if session
                 .remote_connection()
                 .is_some_and(|connection| connection.is_closed())
@@ -2074,8 +2373,12 @@ fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
                 continue;
             }
             let (url, options) =
-                build_health_check_target(session.profile(), session.security_token());
-            let result = probe_once(&url, LOCAL_PROBE_TIMEOUT, &options).await;
+                build_health_check_target(session.profile());
+            let reachable = if session.connection_proof().await.is_some() {
+                proof_backed_identity_is_reachable(session.check_presented_identity(None).await)
+            } else {
+                probe_once(&url, LOCAL_PROBE_TIMEOUT, &options).await.is_ok()
+            };
             let op = state.sessions.operation(&session.profile_id).await;
             let _guard = op.gate.lock().await;
             let current = session.status.lock().await.clone();
@@ -2083,7 +2386,7 @@ fn spawn_liveness_monitor(state: AppState, session: Arc<ActiveSession>) {
                 failures = 0;
                 continue;
             }
-            if result.is_ok() {
+            if reachable {
                 failures = 0;
                 continue;
             }
@@ -2111,24 +2414,7 @@ async fn refresh_session_identity_and_warm_bridge(
     if !state.sessions.is_same_session(&session).await || !session.is_forwarding().await {
         return;
     }
-    let res = if profile.is_local() {
-        fetch_local_identity(
-            &profile.local_host,
-            profile.local_port,
-            security_token.as_deref(),
-        )
-        .await
-    } else {
-        let Some(conn) = session.remote_connection() else {
-            return;
-        };
-        conn.fetch_remote_identity(
-            &profile.remote_host,
-            profile.remote_port,
-            security_token.as_deref(),
-        )
-        .await
-    };
+    let res = session.verify_presented_identity(security_token.as_deref()).await;
 
     let identity = match res {
         Ok(id) => id,
@@ -2150,9 +2436,13 @@ async fn refresh_session_identity_and_warm_bridge(
     if !state.sessions.is_same_session(&session).await {
         return;
     }
-    session
-        .set_identity(identity.pid, identity.workspace_root.clone())
-        .await;
+    if !session.bind_identity(identity.pid, identity.workspace_root.clone()).await {
+        state.sessions.push_log(
+            &profile.id, &profile.name, &state.launcher_logs,
+            "[warn] ChemSSH endpoint identity changed or has no workspace; bridge was not rebound",
+        ).await;
+        return;
+    }
     let scope = if profile.is_local() {
         "local ChemSSH identity"
     } else {
@@ -2219,6 +2509,91 @@ fn spawn_pipe_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     });
 }
 
+/// Keep the published proxy in sync with the actual client-side listener.
+/// Paused sessions may still use reverse forwarding; this does not touch the
+/// local ChemSSH tunnel or change the desired forwarding state.
+async fn reconcile_reverse_proxy(state: &AppState, session: &Arc<ActiveSession>) {
+    let SessionBackend::Remote { connection, reverse_proxy, proxy_bridge_path, .. } = &session.backend else {
+        return;
+    };
+    let profile = session.profile();
+    if !profile.proxy_active() || connection.is_closed() {
+        return;
+    }
+    let proxy = profile.local_proxy.normalized();
+    let addr = proxy.address();
+    let reachable = local_proxy_reachable(&addr).await;
+    let phase = session.status.lock().await.phase.clone();
+    if !matches!(phase.as_str(), "ready" | "paused") {
+        return;
+    }
+    let op = state.sessions.operation(&session.profile_id).await;
+    let Ok(_guard) = op.gate.clone().try_lock_owned() else {
+        return;
+    };
+    if session.stop_requested.load(Ordering::SeqCst)
+        || !state.sessions.is_same_session(session).await
+        || !matches!(session.status.lock().await.phase.as_str(), "ready" | "paused")
+    {
+        return;
+    }
+    let mut channel = reverse_proxy.lock().await;
+    let mut published_path = proxy_bridge_path.lock().await;
+    if !reachable {
+        let Some(mut listener) = channel.take() else { return };
+        if let Some(path) = published_path.take() {
+            let _ = bounded_startup_ssh(async {
+                let sftp = connection.open_sftp().await?;
+                remove_proxy_bridge(&sftp, &path, &listener.proxy_url).await
+            }).await;
+        }
+        let _ = tokio::time::timeout(CLEANUP_IO_TIMEOUT, listener.close()).await;
+        connection.set_reverse_proxy_target(None);
+        let error = "local proxy target is unreachable; reverse proxy withdrawn";
+        session.status.lock().await.local_proxy = LocalProxyStatus {
+            enabled: true,
+            error: Some(error.into()),
+            ..Default::default()
+        };
+        state.sessions.push_log(&profile.id, &profile.name, &state.launcher_logs, error).await;
+        return;
+    }
+    if channel.is_none() {
+        match bounded_startup_ssh(connection.start_reverse_proxy(addr)).await {
+            Ok(listener) => *channel = Some(listener),
+            Err(_) => return,
+        }
+    }
+    let Some(listener) = channel.as_ref() else { return };
+    if published_path.is_some() {
+        return;
+    }
+    let result = bounded_startup_ssh(async {
+        let sftp = connection.open_sftp().await?;
+        write_proxy_bridge(&sftp, profile.remote_port, &listener.proxy_url, &proxy.no_proxy).await
+    }).await;
+    let (bridge, error) = match result {
+        Ok(path) => {
+            *published_path = Some(path);
+            (true, None)
+        }
+        Err(err) => (false, Some(format!("proxy bridge write failed (degraded): {err}"))),
+    };
+    session.status.lock().await.local_proxy = LocalProxyStatus {
+        enabled: true,
+        active: true,
+        proxy_url: Some(listener.proxy_url.clone()),
+        bridge,
+        bridge_path: published_path.clone(),
+        error,
+    };
+    if bridge {
+        state.sessions.push_log(
+            &profile.id, &profile.name, &state.launcher_logs, "local proxy recovered; bridge restored",
+        ).await;
+    }
+}
+
 async fn cleanup_remote_backend(session: &ActiveSession) {
     let SessionBackend::Remote {
         connection,
@@ -2236,15 +2611,16 @@ async fn cleanup_remote_backend(session: &ActiveSession) {
     }
     let proxy = reverse_proxy.lock().await.take();
     let path = proxy_bridge_path.lock().await.take();
+    let owned_proxy_url = proxy.as_ref().map(|channel| channel.proxy_url.clone());
     let close_proxy = async {
         if let Some(mut proxy) = proxy {
             proxy.close().await;
         }
     };
     let remove_bridge = async {
-        if let Some(path) = path {
+        if let (Some(path), Some(url)) = (path, owned_proxy_url) {
             if let Ok(sftp) = connection.open_sftp().await {
-                let _ = remove_proxy_bridge(&sftp, &path).await;
+                let _ = remove_proxy_bridge(&sftp, &path, &url).await;
             }
         }
     };
@@ -2253,26 +2629,6 @@ async fn cleanup_remote_backend(session: &ActiveSession) {
     })
     .await;
     let _ = tokio::time::timeout(Duration::from_millis(250), connection.disconnect()).await;
-}
-
-async fn kill_local_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = tokio::process::Command::new("taskkill.exe");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        cmd.creation_flags(0x0800_0000);
-        let _ = cmd.output().await;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await;
-    }
 }
 
 #[tauri::command]
@@ -2340,12 +2696,32 @@ pub async fn pause_forwarding(
 #[tauri::command]
 pub async fn stop_session(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
     let _guard = state.sessions.stop_operation(&profile_id).await;
+    stop_session_locked(&state, &profile_id).await
+}
+
+/// Hold the same gate across teardown and deletion so concurrent starts cannot
+/// leave an orphan between stopping the service and removing its profile.
+pub(crate) async fn prepare_profile_removal(
+    state: &AppState,
+    profile_id: &str,
+) -> Result<OwnedMutexGuard<()>, String> {
+    let guard = state.sessions.stop_operation(profile_id).await;
+    stop_session_locked(state, profile_id).await?;
+    state.sessions.sessions.lock().await.remove(profile_id);
+    let mut active = state.sessions.active_profile_id.lock().await;
+    if active.as_deref() == Some(profile_id) {
+        *active = None;
+    }
+    Ok(guard)
+}
+
+async fn stop_session_locked(state: &AppState, profile_id: &str) -> Result<(), String> {
     let session = state
         .sessions
         .sessions
         .lock()
         .await
-        .get(&profile_id)
+        .get(profile_id)
         .cloned();
     state
         .chemssh_bridge
@@ -2360,82 +2736,75 @@ pub async fn stop_session(state: State<'_, AppState>, profile_id: String) -> Res
         return Ok(());
     };
 
+    let was_running = session.status.lock().await.running;
     session.stop_requested.store(true, Ordering::SeqCst);
+    let mut stop_error = None;
 
     match &session.backend {
-        SessionBackend::Remote {
-            profile,
-            connection,
-            security_token,
-            ..
-        } => {
-            if let Ok(ident) = connection
-                .fetch_remote_identity(
-                    &profile.remote_host,
-                    profile.remote_port,
-                    security_token.as_deref(),
-                )
-                .await
-            {
-                state
-                    .sessions
-                    .push_log(
-                        &session.profile_id,
-                        &session.profile_name,
-                        &state.launcher_logs,
-                        format!("[session] stopping remote ChemSSH pid {}", ident.pid),
-                    )
-                    .await;
-                let _ = connection.stop_remote_pid(ident.pid).await;
+        SessionBackend::Remote { connection, .. } => {
+            if was_running {
+                let pinned = session.connection_proof().await;
+                let still_owned = match (pinned.as_ref(), remote_owner(&session).await) {
+                    (Some(pinned), Some((workspace, pid, current))) if *pinned == current => {
+                        let exact = current.clone();
+                        session.pin_owner(pid, &workspace, current).await.then_some((pid, exact))
+                    }
+                    _ => None,
+                };
+                if let Some((pid, proof)) = still_owned {
+                    state.sessions.push_log(
+                        &session.profile_id, &session.profile_name, &state.launcher_logs,
+                        format!("[session] stopping remote ChemSSH pid {pid}"),
+                    ).await;
+                    let proxy_env = remote_proxy_env(&session).await;
+                    if connection.stop_owned_remote(session.profile(), &proxy_env, &proof).await.is_err() {
+                        stop_error = Some("remote ChemSSH stop failed; launcher forwarding was closed".to_owned());
+                    }
+                } else {
+                    stop_error = Some(
+                        "could not verify the remote process is this session's ChemSSH; no remote PID was killed and forwarding was closed".into(),
+                    );
+                }
             }
             cleanup_remote_backend(&session).await;
         }
-        SessionBackend::Local {
-            profile,
-            child,
-            security_token,
-        } => {
-            let ident_pid = fetch_local_identity(
-                &profile.local_host,
-                profile.local_port,
-                security_token.as_deref(),
-            )
-            .await
-            .ok()
-            .map(|i| i.pid);
-
+        SessionBackend::Local { profile, child, .. } => {
+            let proof = session.connection_proof().await;
+            let current_owner = if was_running && proof.is_some() {
+                fetch_local_control_identity(&profile.local_host, profile.local_port).await
+            } else {
+                None
+            };
+            let mut stopped_child = None;
             if let Some(mut proc_child) = child.lock().await.take() {
-                let _ = proc_child.kill().await;
+                let pid = proc_child.id();
+                if proc_child.kill().await.is_ok() { stopped_child = pid; }
             }
-            if let Some(pid) = ident_pid {
-                state
-                    .sessions
-                    .push_log(
-                        &session.profile_id,
-                        &session.profile_name,
-                        &state.launcher_logs,
-                        format!("[session] stopping local ChemSSH pid {pid}"),
-                    )
-                    .await;
-                kill_local_pid(pid).await;
+            if let Some(owner) = current_owner.filter(|owner| owner.proof == proof) {
+                if Some(owner.pid) != stopped_child {
+                    state.sessions.push_log(
+                        &session.profile_id, &session.profile_name, &state.launcher_logs,
+                        format!("[session] stopping owner-verified local ChemSSH pid {}", owner.pid),
+                    ).await;
+                    if stop_owned_local_instance(&owner).await.is_err() {
+                        stop_error = Some("local ChemSSH did not acknowledge owner-verified stop; forwarding was closed".into());
+                    }
+                }
+            } else if was_running && stopped_child.is_none() {
+                stop_error = Some("local ChemSSH owner could not be verified; launcher forwarding was closed".into());
             }
         }
     }
 
     let mut status = session.status.lock().await;
-    reset_status(&mut status, "stopped", None);
+    reset_status(&mut status, "stopped", stop_error.clone());
     drop(status);
 
-    state
-        .sessions
-        .push_log(
-            &session.profile_id,
-            &session.profile_name,
-            &state.launcher_logs,
-            "[session] stopped",
-        )
-        .await;
-    Ok(())
+    state.sessions.push_log(
+        &session.profile_id, &session.profile_name, &state.launcher_logs,
+        stop_error.as_deref().unwrap_or("[session] stopped"),
+    ).await;
+    stop_error.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -2587,6 +2956,50 @@ pub async fn stream_session_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proof_backed_auth_challenge_is_healthy_without_a_token() {
+        for status in [401, 403] {
+            let verified = SshError::IdentityHttpStatus { status, owner_verified: true };
+            assert!(is_verified_auth_challenge(&verified));
+            assert!(proof_backed_identity_is_reachable(Err(verified)));
+            let unverified = SshError::IdentityHttpStatus { status, owner_verified: false };
+            assert!(!is_verified_auth_challenge(&unverified));
+            assert!(!proof_backed_identity_is_reachable(Err(unverified)));
+        }
+        assert!(!proof_backed_identity_is_reachable(Err(SshError::IdentityHttpStatus {
+            status: 404, owner_verified: true,
+        })));
+        assert!(!proof_backed_identity_is_reachable(Err(SshError::Protocol(
+            "identity endpoint returned HTTP 401".into(),
+        ))));
+    }
+
+    #[tokio::test]
+    async fn unrelated_local_listener_gets_no_profile_token_and_is_never_ready() {
+        use tokio::io::{AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = Profile::local_defaults();
+        profile.local_port = listener.local_addr().unwrap().port();
+        let mock = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut header = String::new();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
+                header.push_str(&line);
+            }
+            assert!(header.starts_with("GET /api/system/identity "));
+            assert!(!header.to_ascii_lowercase().contains("x-chemssh-token"));
+            assert!(!header.contains("test-profile-token"));
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let result = inspect_local_endpoint(&profile, Some("test-profile-token")).await;
+        assert!(matches!(result, Err(message) if message.contains("HTTP 404")));
+        mock.await.unwrap();
+    }
+
 
     #[tokio::test]
     async fn stop_cancels_start_before_waiting_for_its_resources() {
@@ -2787,59 +3200,61 @@ mod tests {
     }
 
     #[test]
-    fn occupied_port_fails_when_identity_cannot_be_verified() {
-        let verified = ChemSshIdentity {
+    fn reusable_port_requires_live_identity_in_requested_workspace() {
+        let expected = "/home/user/project";
+        let mut verified = ChemSshIdentity {
             app: "chemssh".into(),
             runtime: "rust".into(),
             project_version: "0.4.0".into(),
             pid: 4321,
+            workspace_root: expected.into(),
             ..Default::default()
         };
         assert_eq!(
-            decide_occupied_port_outcome("127.0.0.1", 8888, Ok(verified)),
-            OccupiedPortOutcome::Reuse(
-                "remote ChemSSH is reusable (pid 4321, version 0.4.0 (rust)); starting tunnel without launching another server".into()
-            )
+            checked_port_identity(expected, Ok(verified.clone())).unwrap(),
+            verified
         );
-        match decide_occupied_port_outcome(
-            "127.0.0.1",
-            8888,
-            Err("unexpected identity app \"other\"".into()),
-        ) {
-            OccupiedPortOutcome::Fail(msg) => {
-                assert!(msg.contains("127.0.0.1:8888"));
-                assert!(msg.contains("could not be verified as a reusable ChemSSH server"));
-            }
-            OccupiedPortOutcome::Reuse(line) => panic!("must not reuse unverified port: {line}"),
-        }
+        verified.workspace_root = "/home/user/other".into();
+        assert!(checked_port_identity(expected, Ok(verified)).is_err());
+        assert!(checked_port_identity(expected, Err("unrecognized service".into())).is_err());
+    }
+
+    #[test]
+    fn health_checks_never_carry_a_credential() {
+        let mut profile = Profile::local_defaults();
+        profile.health_check_url = "http://127.0.0.1:8888/ping?token=ignored&check=1".into();
+        let (url, options) = build_health_check_target(&profile);
+        assert_eq!(url, "http://127.0.0.1:8888/ping?check=1");
+        assert!(options.headers.is_empty());
+    }
+
+    #[test]
+    fn credential_loading_respects_profile_flags() {
+        let mut profile = Profile::remote_defaults();
+        profile.id = "example".into();
+        let secrets = core_secret::MemoryStore::new();
+        secrets.set(&profile.id, KEY_PASSWORD, "password").unwrap();
+        secrets.set(&profile.id, KEY_PRIVATE_PASSPHRASE, "passphrase").unwrap();
+        let disabled = load_ssh_credentials_from(&secrets, &profile).unwrap();
+        assert!(disabled.password.is_none() && disabled.private_key_passphrase.is_none());
+        profile.has_password = true;
+        profile.has_private_key_passphrase = true;
+        let enabled = load_ssh_credentials_from(&secrets, &profile).unwrap();
+        assert!(enabled.password.is_some() && enabled.private_key_passphrase.is_some());
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum OccupiedPortOutcome {
-    Reuse(String),
-    Fail(String),
-}
-
-fn decide_occupied_port_outcome(
-    host: &str,
-    port: u16,
-    identity_res: Result<ChemSshIdentity, String>,
-) -> OccupiedPortOutcome {
-    match identity_res {
-        Ok(identity) => {
-            let rt_suffix = if identity.runtime.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", identity.runtime.trim())
-            };
-            OccupiedPortOutcome::Reuse(format!(
-                "remote ChemSSH is reusable (pid {}, version {}{rt_suffix}); starting tunnel without launching another server",
-                identity.pid, identity.project_version
-            ))
-        }
-        Err(err) => OccupiedPortOutcome::Fail(format!(
-            "remote port {host}:{port} is already in use and could not be verified as a reusable ChemSSH server: {err}"
-        )),
+#[cfg(test)]
+fn checked_port_identity(
+    expected_workspace_root: &str,
+    identity: Result<ChemSshIdentity, String>,
+) -> Result<ChemSshIdentity, String> {
+    let identity = identity?;
+    if !expected_workspace_root.starts_with('/')
+        || identity.workspace_root != expected_workspace_root
+        || identity.pid == 0
+    {
+        return Err("remote identity does not match the checked ChemSSH workspace".into());
     }
+    Ok(identity)
 }

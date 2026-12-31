@@ -76,12 +76,12 @@
       </el-checkbox>
 
       <div class="installer-actions">
-        <el-button :disabled="busy" :loading="checking" @click="check">{{ t('launcher.installerCheck') }}</el-button>
-        <el-button type="primary" :disabled="busy || !canRun" :loading="busy" @click="run('auto')">
+        <el-button :disabled="busy || checking || !targetScope" :loading="checking" @click="check">{{ t('launcher.installerCheck') }}</el-button>
+        <el-button type="primary" :disabled="busy || checking || !canRun" :loading="busy" @click="run('auto')">
           {{ primaryLabel }}
         </el-button>
-        <el-button :disabled="busy || !status?.installed" @click="repair">{{ t('launcher.installerRepair') }}</el-button>
-        <el-button v-if="phase === 'done' || (status?.installed && (status.action === 'up_to_date' || status.action === 'ahead'))" :disabled="busy" @click="apply">
+        <el-button :disabled="busy || checking || !status?.installed" @click="repair">{{ t('launcher.installerRepair') }}</el-button>
+        <el-button v-if="applyTarget" :disabled="busy || checking" :loading="applying" @click="apply">
           {{ t('launcher.installerApply') }}
         </el-button>
       </div>
@@ -104,6 +104,7 @@ import { Check, InfoFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, postJSON, type Profile } from '../api'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
+import { checkedInstallerTarget, completedInstallerTarget, currentInstallerTarget, installerTargetScope, type InstallerTarget } from '../installerTarget'
 import { t } from '../i18n'
 
 interface InstallerOptions {
@@ -137,9 +138,11 @@ interface InstallerProgress {
   message: string
   lines: string[]
   next: number
+  runtime?: BackendRuntime | null
+  install_dir?: string | null
 }
 
-const props = defineProps<{ profileId: string; embedded?: boolean; canSave?: boolean }>()
+const props = defineProps<{ profileId: string; profileTarget: string; embedded?: boolean; canSave?: boolean; beforeApply?: () => Promise<boolean> }>()
 const emit = defineEmits<{ (e: 'applied', profile: Profile): void; (e: 'save'): void }>()
 
 const STORAGE_PREFIX = 'chemssh-launcher:installer:'
@@ -170,18 +173,31 @@ const emptyOptions = (): InstallerOptions => ({
 })
 
 const options = reactive<InstallerOptions>(emptyOptions())
-const status = ref<InstallerCheck | null>(null)
+const checked = ref<{ scope: string; result: InstallerCheck } | null>(null)
 const checking = ref(false)
 const starting = ref(false)
 const phase = ref<InstallerProgress['phase']>('idle')
+const evidence = ref<InstallerTarget | null>(null)
+let installedByRun: InstallerTarget | null = null
+const applying = ref(false)
 const resultMessage = ref('')
 const logLines = ref<string[]>([])
 const logEl = ref<HTMLElement | null>(null)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let nextLine = 0
 let requestGen = 0
+let disposed = false
 
-const busy = computed(() => starting.value || phase.value === 'running')
+const busy = computed(() => applying.value || starting.value || phase.value === 'running')
+const targetScope = computed(() => installerTargetScope(props.profileId, props.profileTarget, [
+  options.install_dir, options.python, options.pip_index, options.proxy_prefix, options.ignore_pre_start,
+]))
+const status = computed(() => checked.value?.scope === targetScope.value ? checked.value.result : null)
+const applyTarget = computed(() => currentInstallerTarget(evidence.value, targetScope.value))
+
+function currentRequest(profileId: string, gen: number) {
+  return !disposed && requestGen === gen && props.profileId === profileId
+}
 const canRun = computed(
   () => !!status.value && status.value.action !== 'up_to_date' && status.value.action !== 'ahead'
 )
@@ -268,13 +284,14 @@ function payload(extra: Record<string, unknown> = {}) {
   return { profile_id: props.profileId, options: { ...options }, ...extra }
 }
 
-async function withHostKey<T>(path: string, body: Record<string, unknown>): Promise<T> {
+async function withHostKey<T>(path: string, body: Record<string, unknown>, isCurrent: () => boolean): Promise<T> {
   try {
     return await postJSON<T>(path, body)
   } catch (error) {
     const hostKey = hostKeyFromError(error)
-    if (!hostKey) throw error
+    if (!hostKey || !isCurrent()) throw error
     const trust = await confirmHostKey(hostKey)
+    if (!isCurrent()) throw 'cancel'
     return await postJSON<T>(path, { ...body, ...trust })
   }
 }
@@ -287,19 +304,26 @@ function reportError(error: unknown) {
 
 async function check() {
   const reqProfileId = props.profileId
-  const gen = requestGen
+  const scope = targetScope.value
+  if (disposed || !scope || busy.value || checking.value) return
+  const gen = ++requestGen
+  stopPolling()
   checking.value = true
+  checked.value = null
+  evidence.value = null
+  installedByRun = null
+  phase.value = 'idle'
+  resultMessage.value = ''
+  const isCurrent = () => currentRequest(reqProfileId, gen) && targetScope.value === scope
   try {
-    const res = await withHostKey<InstallerCheck>('/api/installer/check', payload())
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
-    status.value = res
+    const result = await withHostKey<InstallerCheck>('/api/installer/check', payload(), isCurrent)
+    if (!isCurrent()) return
+    checked.value = { scope, result }
+    evidence.value = checkedInstallerTarget(scope, result)
   } catch (error) {
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
-    reportError(error)
+    if (isCurrent()) reportError(error)
   } finally {
-    if (gen === requestGen && props.profileId === reqProfileId) {
-      checking.value = false
-    }
+    if (currentRequest(reqProfileId, gen)) checking.value = false
   }
 }
 
@@ -312,63 +336,76 @@ async function poll() {
   stopPolling()
   const reqProfileId = props.profileId
   const gen = requestGen
-  if (!reqProfileId) return
-  const wasRunning = phase.value === 'running'
+  if (disposed || !reqProfileId) return
   try {
     const res = await api<InstallerProgress>(
       `/api/installer/status?profile_id=${encodeURIComponent(reqProfileId)}&since=${nextLine}`
     )
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
+    if (!currentRequest(reqProfileId, gen)) return
     if (res.lines.length) {
       logLines.value = [...logLines.value, ...res.lines].slice(-1500)
       nextLine = res.next
       await nextTick()
-      if (gen !== requestGen || props.profileId !== reqProfileId) return
+      if (!currentRequest(reqProfileId, gen)) return
       if (logEl.value) logEl.value.scrollTop = logEl.value.scrollHeight
     }
     phase.value = res.phase === 'idle' ? 'idle' : res.phase
     resultMessage.value = res.message
-    if (res.phase === 'running') {
-      pollTimer = setTimeout(poll, 700)
-    } else if (res.phase === 'done' && wasRunning) {
-      await check()
-    }
+    // Historical polls do not establish the server/configuration that owned
+    // the job. Only a run started for this scope or a fresh check can authorize
+    // Apply; reopening a panel with an old completion requires Check.
+    evidence.value = completedInstallerTarget(installedByRun, targetScope.value, res)
+    if (res.phase === 'running') pollTimer = setTimeout(poll, 700)
   } catch {
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
+    if (!currentRequest(reqProfileId, gen)) return
     pollTimer = setTimeout(poll, 2000)
   }
 }
 
 async function run(mode: 'auto' | 'repair') {
   const reqProfileId = props.profileId
-  const gen = requestGen
+  const scope = targetScope.value
+  if (disposed || !scope || !status.value || busy.value || checking.value) return
+  const gen = ++requestGen
+  stopPolling()
   starting.value = true
+  evidence.value = null
+  installedByRun = null
+  const isCurrent = () => currentRequest(reqProfileId, gen) && targetScope.value === scope
   logLines.value = []
   nextLine = 0
   resultMessage.value = ''
   try {
-    const result = await withHostKey<InstallerCheck>('/api/installer/run', payload({ mode }))
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
-    status.value = result
+    const result = await withHostKey<InstallerCheck>('/api/installer/run', payload({ mode }), isCurrent)
+    if (!currentRequest(reqProfileId, gen)) return
+    if (isCurrent()) checked.value = { scope, result }
     if (result.action === 'up_to_date' || result.action === 'ahead') {
+      if (isCurrent()) evidence.value = checkedInstallerTarget(scope, result)
       phase.value = 'idle'
       return
+    }
+    if (isCurrent() && result.latest_runtime && result.install_dir) {
+      installedByRun = { scope, runtime: result.latest_runtime, install_dir: result.install_dir }
     }
     phase.value = 'running'
     await poll()
   } catch (error) {
-    if (gen !== requestGen || props.profileId !== reqProfileId) return
+    if (!currentRequest(reqProfileId, gen)) return
     phase.value = 'idle'
     reportError(error)
   } finally {
-    if (gen === requestGen && props.profileId === reqProfileId) {
+    if (currentRequest(reqProfileId, gen)) {
       starting.value = false
     }
   }
 }
 
 async function repair() {
+  const reqProfileId = props.profileId
+  const gen = requestGen
+  const scope = targetScope.value
   const s = status.value
+  if (!s || !scope || busy.value || checking.value) return
   const isRustTarget = s?.latest_runtime === 'rust'
   const message =
     s?.action === 'ahead'
@@ -387,21 +424,37 @@ async function repair() {
   } catch {
     return
   }
-  await run('repair')
+  if (currentRequest(reqProfileId, gen) && targetScope.value === scope) await run('repair')
 }
 
 async function apply() {
+  const target = applyTarget.value
+  const reqProfileId = props.profileId
+  const gen = requestGen
+  if (disposed || !target || !reqProfileId || busy.value || checking.value) return
+  applying.value = true
   try {
     await ElMessageBox.confirm(t('launcher.installerApplyConfirm'), t('launcher.installerApply'), { type: 'warning' })
-    const runtime =
-      phase.value === 'done'
-        ? (status.value?.latest_runtime ?? status.value?.installed_runtime)
-        : (status.value?.installed_runtime ?? status.value?.latest_runtime)
-    const profile = await postJSON<Profile>('/api/installer/apply', payload(runtime ? { runtime } : {}))
+    if (!currentRequest(reqProfileId, gen) || (props.beforeApply && !(await props.beforeApply()))) return
+    // beforeApply can save an edited profile with the same ID but a new host.
+    await nextTick()
+    if (!currentRequest(reqProfileId, gen)) return
+    if (applyTarget.value !== target) {
+      ElMessage.warning(t('launcher.installerRecheckTarget'))
+      return
+    }
+    const profile = await postJSON<Profile>('/api/installer/apply', {
+      profile_id: reqProfileId,
+      runtime: target.runtime,
+      options: { ...options, install_dir: target.install_dir }
+    })
+    if (!currentRequest(reqProfileId, gen)) return
     ElMessage.success(t('launcher.installerApplied'))
     emit('applied', profile)
   } catch (error) {
-    reportError(error)
+    if (currentRequest(reqProfileId, gen)) reportError(error)
+  } finally {
+    if (currentRequest(reqProfileId, gen)) applying.value = false
   }
 }
 
@@ -412,7 +465,10 @@ watch(
     stopPolling()
     checking.value = false
     starting.value = false
-    status.value = null
+    applying.value = false
+    installedByRun = null
+    evidence.value = null
+    checked.value = null
     phase.value = 'idle'
     resultMessage.value = ''
     logLines.value = []
@@ -423,7 +479,11 @@ watch(
   { immediate: true }
 )
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  disposed = true
+  requestGen += 1
+  stopPolling()
+})
 </script>
 
 <style scoped>

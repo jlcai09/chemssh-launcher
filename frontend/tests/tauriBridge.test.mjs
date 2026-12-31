@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { baseName, joinPath, parentPath } from '../src/filePaths.ts'
+import { authorizeUploadOverwrite, normalizeUploadEntries, snapshotUploadFileConflicts } from '../src/uploadEntries.ts'
+import { planCopyRoots } from '../src/copyPlan.ts'
+import { checkedInstallerTarget, completedInstallerTarget, currentInstallerTarget, installerTargetScope } from '../src/installerTarget.ts'
 
 import {
   acceptTerminalOutput,
@@ -14,6 +18,7 @@ import {
   parseTauriInvokeError,
   resolveTauriCommand,
   tauriFileIconURL,
+  uploadFormViaTauri,
 } from '../src/tauriBridge.ts'
 
 test('manual download opens the fixed launcher release without passing a URL', () => {
@@ -81,7 +86,7 @@ test('maps session, terminal, SFTP, local FS, and transfer routes to Tauri comma
     resolveTauriCommand('/api/session/start', 'POST', { id: 'p1', accept_host_key: true }),
     {
       command: 'start_session',
-      args: { profileId: 'p1', hostKeyPolicy: 'accept_new' },
+      args: { profileId: 'p1', hostKeyPolicy: null },
     },
   )
   assert.deepEqual(resolveTauriCommand('/api/session/stop', 'POST', { id: 'p1' }), {
@@ -147,7 +152,7 @@ test('maps session, terminal, SFTP, local FS, and transfer routes to Tauri comma
     resolveTauriCommand('/api/sftp/reconnect', 'POST', { session: 's1', accept_host_key: true }),
     {
       command: 'sftp_reconnect',
-      args: { profileId: 's1', hostKeyPolicy: 'accept_new' },
+      args: { profileId: 's1', hostKeyPolicy: null },
     },
   )
   assert.deepEqual(
@@ -467,9 +472,9 @@ test('native save cancellation starts no SFTP transfer and a chosen path uses IP
     assert.deepEqual(calls, [{ command: 'pick_sftp_download_path', args: { suggestedName: 'report.txt' } }])
     destination = '/home/user/Downloads/report.txt'
     assert.deepEqual(await pickTauriDownloadTargets(sources), [{ local_path: destination, renamed: false }])
-    await runTauriDownload('session', sources[0].path, destination, 'download-1', true)
+    await runTauriDownload('session', sources[0].path, destination, 'download-1', false)
     assert.deepEqual(calls.at(-1), { command: 'sftp_download_local', args: {
-      profileId: 'session', remotePath: sources[0].path, localPath: destination, transferId: 'download-1', overwrite: true,
+      profileId: 'session', remotePath: sources[0].path, localPath: destination, transferId: 'download-1', overwrite: false,
     } })
     await invokeApi('/api/transfer-control', { method: 'POST', body: JSON.stringify({ id: 'download-test', action: 'reset' }) })
     assert.deepEqual(calls.at(-1), { command: 'control_transfer', args: { id: 'download-test', action: 'reset' } })
@@ -491,7 +496,7 @@ test('native batch picks one folder and routes file downloads without the HTTP a
     assert.deepEqual(resolveTauriCommand('/api/sftp/download-local', 'POST', {
       session: 'session', path: '/b/a.txt', local_path: '/downloads', relative_path: 'a.txt', transfer_id: 'copy-1',
     }), { command: 'sftp_download_local', args: {
-      profileId: 'session', remotePath: '/b/a.txt', localPath: '/downloads/a.txt', transferId: 'copy-1',
+      profileId: 'session', remotePath: '/b/a.txt', localPath: '/downloads/a.txt', transferId: 'copy-1', overwrite: null,
     } })
   } finally {
     delete globalThis.window
@@ -576,7 +581,7 @@ test('maps installer routes to Tauri commands', () => {
     }),
     {
       command: 'installer_check',
-      args: { profileId: 'p1', options: { install_dir: '~/.chemssh' }, hostKeyPolicy: 'accept_new' },
+      args: { profileId: 'p1', options: { install_dir: '~/.chemssh' }, hostKeyPolicy: null },
     },
   )
   assert.deepEqual(resolveTauriCommand('/api/installer/run', 'POST', { profile_id: 'p1', mode: 'repair' }), {
@@ -690,4 +695,193 @@ test('maps port check, SSH config import, and local file picker routes to Tauri 
     resolveTauriCommand('/api/backend/pick-file', 'POST', { title: 'Pick key', default_dir: '~/.ssh' }),
     { command: 'pick_local_file', args: { title: 'Pick key', defaultDir: '~/.ssh' } },
   )
+})
+
+test('host key approval is bound to the exact verified tuple on every IPC route', () => {
+  const identity = { address: 'build.example:2222', key_type: 'ssh-ed25519', fingerprint: 'SHA256:confirmed' }
+  for (const route of [
+    '/api/installer/check', '/api/installer/run', '/api/session/start', '/api/session/shell/open',
+    '/api/profile-test', '/api/sftp/connect', '/api/sftp/reconnect',
+  ]) {
+    for (const action of ['accept_new', 'replace_changed']) {
+      const host_key_policy = { [action]: identity }
+      assert.deepEqual(resolveTauriCommand(route, 'POST', { host_key_policy }).args.hostKeyPolicy, host_key_policy, route)
+    }
+    assert.equal(resolveTauriCommand(route, 'POST', { accept_host_key: true }).args.hostKeyPolicy, null)
+    assert.equal(resolveTauriCommand(route, 'POST', { host_key_policy: { accept_new: { address: 'other' } } }).args.hostKeyPolicy, null)
+  }
+})
+
+test('native and remote paths preserve POSIX backslashes and Windows roots', () => {
+  assert.equal(joinPath('/home/user', 'a\\b', 'local'), '/home/user/a\\b')
+  assert.equal(joinPath('/home/user\\', 'file', 'local'), '/home/user\\/file')
+  assert.equal(baseName('/home/user/a\\b', 'remote'), 'a\\b')
+  assert.equal(parentPath('/home/user/a\\b', 'remote'), '/home/user')
+  assert.equal(joinPath('C:\\Temp', 'sub/file', 'local'), 'C:\\Temp\\sub\\file')
+  assert.equal(parentPath('C:\\Temp', 'local'), 'C:\\')
+  assert.equal(parentPath('\\\\server\\share\\dir', 'local'), '\\\\server\\share')
+  assert.equal(parentPath('\\\\server\\share', 'local'), '\\\\server\\share')
+  const mapped = resolveTauriCommand('/api/sftp/compress', 'POST', { paths: ['/tmp/note\\'], session: 's1' })
+  assert.deepEqual(mapped.args.entries, ['note\\'])
+})
+
+test('normalizing upload paths rejects duplicate destinations and folder aliases', () => {
+  const entriesFor = (...paths) => paths.map(path => ({ file: { name: path }, relativePath: path, displayPath: path, rootName: path.split('/')[0] }))
+  assert.deepEqual(normalizeUploadEntries(entriesFor('a b.txt', 'a_b.txt')).collisions, ['a_b.txt'])
+  assert.deepEqual(normalizeUploadEntries(entriesFor('a b/f1', 'a_b/f2')).collisions, ['a_b'])
+  assert.deepEqual(normalizeUploadEntries(entriesFor('a_b', 'a_b/f1')).collisions, ['a_b'])
+  assert.deepEqual(normalizeUploadEntries(entriesFor('a b/f1', 'a b/f2')).collisions, [])
+})
+
+test('settings PATCH sends only the language or terminal fields that changed', () => {
+  for (const patch of [{ close_to_tray: true }, { language: 'zh' },
+    { terminal_font_family: 'monospace' }, { terminal_font_size: 14, terminal_scrollback: 4000 },
+    { terminal_copy_on_select: false }]) {
+    assert.deepEqual(resolveTauriCommand('/api/ui-settings', 'PATCH', patch), {
+      command: 'patch_ui_settings', args: { patch },
+    })
+  }
+})
+
+test('terminal sidebar SFTP dial carries its owning shell session', () => {
+  assert.deepEqual(resolveTauriCommand('/api/sftp/connect', 'POST', { id: 'profile', terminal_session_id: 'shell' }), {
+    command: 'sftp_connect', args: { profileId: 'profile', terminalSessionId: 'shell', hostKeyPolicy: null },
+  })
+})
+
+
+test('copy normalization resolves one exact destination for fast copy and fallback', async () => {
+  const entry = { name: 'a b.txt', path: '/home/user/src/a b.txt' }
+  const prompted = []
+  const roots = await planCopyRoots(
+    [{ entry, name: 'a_b.txt' }],
+    [{ name: 'a b.txt' }, { name: 'a_b.txt' }],
+    name => name,
+    async name => {
+      prompted.push(name)
+      return { action: 'overwrite', applyAll: false }
+    },
+    name => new Error(name),
+  )
+  assert.deepEqual(prompted, ['a_b.txt'])
+  assert.deepEqual(roots, [{ entry, rootName: 'a_b.txt', overwrite: true }])
+  const body = {
+    source_path: entry.path, source_session: 'source',
+    target_path: '/home/user/dst', target_session: 'target',
+    relative_path: roots[0].rootName, overwrite: roots[0].overwrite,
+  }
+  const fallback = resolveTauriCommand('/api/sftp/copy-remote', 'POST', body)
+  assert.equal(fallback.args.srcPath, entry.path)
+  assert.equal(fallback.args.dstPath, '/home/user/dst/a_b.txt')
+  assert.equal(fallback.args.overwrite, true)
+})
+
+test('missing and suffixed copy targets remain no-clobber despite apply-all', async () => {
+  const plan = await planCopyRoots(
+    [{ entry: 1, name: 'a' }, { entry: 2, name: 'a.new' }, { entry: 3, name: 'b' }],
+    [{ name: 'a' }, { name: 'b' }],
+    name => name,
+    async () => ({ action: 'suffix', applyAll: true }),
+    name => new Error(name),
+  )
+  assert.deepEqual(plan, [
+    { entry: 1, rootName: 'a.new.new', overwrite: false },
+    { entry: 2, rootName: 'a.new', overwrite: false },
+    { entry: 3, rootName: 'b.new', overwrite: false },
+  ])
+  for (const item of plan) {
+    const command = resolveTauriCommand('/api/local/copy', 'POST', {
+      source_path: '/source/file', target_path: '/target',
+      relative_path: item.rootName, overwrite: item.overwrite,
+    })
+    assert.equal(command.args.dst, '/target/' + item.rootName)
+    assert.equal(command.args.overwrite, false)
+  }
+  assert.equal(resolveTauriCommand('/api/local/copy', 'POST', { src: '/a', dst: '/b' }).args.overwrite, false)
+  assert.equal(resolveTauriCommand('/api/local/copy', 'POST', { src: '/a', dst: '/b', overwrite: 'true' }).args.overwrite, false)
+  assert.equal(resolveTauriCommand('/api/local/copy', 'POST', { src: '/a', dst: '/b', overwrite: true }).args.overwrite, true)
+  for (const route of ['upload-local', 'download-local', 'copy-remote']) {
+    assert.equal(resolveTauriCommand('/api/sftp/' + route, 'POST', { overwrite: false }).args.overwrite, false)
+    assert.equal(resolveTauriCommand('/api/sftp/' + route, 'POST', {}).args.overwrite, null)
+  }
+})
+
+test('a check for directory B supersedes A and applies only the checked runtime', () => {
+  const a = installerTargetScope('p1', 'user@example.com:22', ['~/A'])
+  const b = installerTargetScope('p1', 'user@example.com:22', ['~/B'])
+  const previous = { scope: a, runtime: 'rust', install_dir: '/home/user/A' }
+  assert.equal(currentInstallerTarget(previous, b), null)
+  assert.equal(completedInstallerTarget(previous, b, { phase: 'done', ...previous }), null)
+  assert.equal(completedInstallerTarget(null, a, { phase: 'done', ...previous }), null)
+  assert.equal(checkedInstallerTarget(b, { installed: false, action: 'install', install_dir: '/home/user/B' }), null)
+  const fresh = checkedInstallerTarget(b, { installed: true, action: 'ahead', installed_runtime: 'python', install_dir: '/home/user/B' })
+  assert.deepEqual(currentInstallerTarget(fresh, b), { scope: b, runtime: 'python', install_dir: '/home/user/B' })
+  const sameIDNewHost = installerTargetScope('p1', 'user@example.org:22', ['~/B'])
+  assert.equal(currentInstallerTarget(fresh, sameIDNewHost), null)
+})
+
+test('upload preflight observes only exact matching files under existing real folders', async () => {
+  const calls = []
+  const dir = name => ({ name, is_dir: true })
+  const file = name => ({ name, is_dir: false })
+  const listed = {
+    project: [file('observed.txt'), dir('nested'), { ...dir('symlink'), is_symlink: true }],
+    'project/nested': [file('also-observed.txt')],
+  }
+  const conflicts = await snapshotUploadFileConflicts([
+    'top.txt', 'TOP.TXT', 'project/observed.txt', 'project/nested/also-observed.txt',
+    'project/nested/arrives-later.txt', 'project/symlink/not-authorized.txt', 'new-folder/file.txt',
+  ], [file('top.txt'), dir('project')], async path => {
+    calls.push(path)
+    return listed[path]
+  })
+  assert.deepEqual(calls, ['project', 'project/nested'])
+  assert.deepEqual([...conflicts], ['top.txt', 'project/observed.txt', 'project/nested/also-observed.txt'])
+  listed['project/nested'].push(file('arrives-later.txt'))
+  assert.equal(conflicts.has('project/nested/arrives-later.txt'), false)
+})
+
+test('byte upload IPC defaults to no-clobber and accepts approval only for the exact queued target', async () => {
+  const calls = []
+  const previousWindow = globalThis.window
+  globalThis.window = { __TAURI_INTERNALS__: {
+    invoke: async (command, args) => {
+      if (command === 'sftp_upload_bytes_begin') {
+        calls.push(args)
+        if (args.remotePath.endsWith('late.txt')) throw new Error('remote destination already exists; overwrite was not approved')
+        return { upload_id: 'upload-test' }
+      }
+    },
+  } }
+  try {
+    const formFor = relative => {
+      const form = new FormData()
+      form.set('session', 'sftp-1')
+      form.set('path', '/target')
+      form.set('relative_path', relative)
+      form.set('file', new File([''], 'source'))
+      return form
+    }
+    const late = formFor('late.txt')
+    await assert.rejects(uploadFormViaTauri(late), /overwrite was not approved/)
+
+    const observed = formFor('folder/known.txt')
+    authorizeUploadOverwrite(observed, '/target/folder/known.txt')
+    await uploadFormViaTauri(observed)
+
+    const suffixed = formFor('folder/known.txt.new')
+    authorizeUploadOverwrite(suffixed, '/target/folder/known.txt')
+    await uploadFormViaTauri(suffixed)
+
+    const unbound = formFor('other.txt')
+    unbound.set('overwrite', 'true')
+    await uploadFormViaTauri(unbound)
+    assert.deepEqual(calls.map(call => [call.remotePath, call.overwrite]), [
+      ['/target/late.txt', false], ['/target/folder/known.txt', true],
+      ['/target/folder/known.txt.new', false], ['/target/other.txt', false],
+    ])
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
 })

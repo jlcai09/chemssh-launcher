@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_config::{load_ui_settings_file, save_ui_settings_file, WindowBounds};
+use core_config::{load_ui_settings_file, update_ui_settings_file, WindowBounds};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
@@ -101,36 +101,34 @@ fn save_window_bounds_snapshot(window: &tauri::Window) {
         return;
     }
     let state = window.state::<AppState>();
-    let Ok(mut settings) = load_ui_settings_file(&state.settings_path) else {
-        return;
-    };
-    let maximized = window.is_maximized().unwrap_or(false);
-    if maximized {
-        if let Some(ref mut prev) = settings.window_bounds {
-            if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
-                if is_likely_maximized_snapshot(prev, ww, wh) {
-                    *prev = compute_default_restore_bounds(wx, wy, ww, wh, true);
+    let _ = update_ui_settings_file(&state.settings_path, |settings| {
+        let maximized = window.is_maximized().unwrap_or(false);
+        if maximized {
+            if let Some(ref mut prev) = settings.window_bounds {
+                if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
+                    if is_likely_maximized_snapshot(prev, ww, wh) {
+                        *prev = compute_default_restore_bounds(wx, wy, ww, wh, true);
+                    } else {
+                        prev.maximized = true;
+                    }
                 } else {
                     prev.maximized = true;
                 }
-            } else {
-                prev.maximized = true;
+            } else if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
+                settings.window_bounds = Some(compute_default_restore_bounds(wx, wy, ww, wh, true));
             }
-        } else if let Some((wx, wy, ww, wh)) = window_monitor_work_area(window) {
-            settings.window_bounds = Some(compute_default_restore_bounds(wx, wy, ww, wh, true));
+        } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            if size.width >= 480 && size.height >= 360 {
+                settings.window_bounds = Some(WindowBounds {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: false,
+                });
+            }
         }
-    } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-        if size.width >= 480 && size.height >= 360 {
-            settings.window_bounds = Some(WindowBounds {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-                maximized: false,
-            });
-        }
-    }
-    let _ = save_ui_settings_file(&state.settings_path, &settings);
+    });
 }
 
 fn apply_initial_window_bounds(window: &tauri::WebviewWindow, saved: Option<&WindowBounds>) {
@@ -382,6 +380,7 @@ pub fn run() {
             commands::backend::get_version,
             commands::backend::get_ui_settings,
             commands::backend::save_ui_settings,
+            commands::backend::patch_ui_settings,
             commands::backend::get_backend_info,
             commands::backend::get_launcher_logs,
             commands::backend::open_config_dir,

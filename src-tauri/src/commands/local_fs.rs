@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use core_transfer::{
-    build_compress_step, build_extract_step, detect_local_tools, list_local_dir, local_copy,
-    local_create_file, local_delete, local_home, local_mkdir, local_rename, next_archive_name,
+    build_compress_step, build_extract_step, detect_local_tools, list_local_dir,
+    local_create_file, local_home, local_mkdir, local_rename, next_archive_name,
     run_local_step, ArchiveTools, FsEntry,
 };
+use core_transfer::local_fs::{local_copy_with_hooks, strip_trailing_separators};
 use tauri::State;
 
 use crate::commands::backend::{open_path_in_system, open_text_file_in_system};
@@ -40,28 +41,60 @@ pub fn local_rename_cmd(from: String, to: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn local_delete_cmd(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let target = PathBuf::from(path);
-        #[cfg(target_os = "windows")]
-        {
-            // Never pass symlinks/reparse points to SHFileOperationW recycle bin;
-            // unlink the link itself directly so the target is never touched.
-            let trimmed = target.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
-            let probe = if trimmed.is_empty() {
-                target.as_path()
-            } else {
-                std::path::Path::new(&trimmed)
-            };
-            let is_symlink = std::fs::symlink_metadata(probe)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            if !is_symlink && win_native::move_to_trash(&target).is_ok() {
-                return Ok(());
-            }
+        let target = strip_trailing_separators(&PathBuf::from(path));
+        if target.file_name().is_none() {
+            return Err("invalid path for trash".into());
         }
-        local_delete(&target).map_err(|e| e.to_string())
+        std::fs::symlink_metadata(&target).map_err(|err| err.to_string())?;
+        move_to_trash(&target).map_err(|err| format!("could not move to trash: {err}"))
     })
     .await
     .map_err(|e| format!("local delete task join error: {e}"))?
+}
+
+#[cfg(target_os = "windows")]
+fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    win_native::move_to_trash(path)
+}
+
+#[cfg(target_os = "linux")]
+fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    use gio::prelude::FileExt;
+    gio::File::for_path(path)
+        .trash(None::<&gio::Cancellable>)
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    // Call Foundation's trash operation; no Finder automation nor shell
+    // interpolation of the selected path is needed.
+    const SCRIPT: &str = r#"
+        ObjC.import('Foundation');
+        function run(argv) {
+            const url = $.NSURL.fileURLWithPath(argv[0]);
+            const error = Ref();
+            if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, error)) {
+                throw new Error(ObjC.unwrap(error[0].localizedDescription));
+            }
+        }
+    "#;
+    let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT, "--"])
+        .arg(path)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn move_to_trash(_path: &std::path::Path) -> Result<(), String> {
+    Err("trash is unavailable on this platform".into())
 }
 
 #[tauri::command]
@@ -70,30 +103,30 @@ pub async fn local_copy_cmd(
     src: String,
     dst: String,
     transfer_id: Option<String>,
+    overwrite: Option<bool>,
 ) -> Result<(), String> {
     let transfers = std::sync::Arc::clone(&state.transfers);
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let src_path = PathBuf::from(&src);
         let dst_path = PathBuf::from(&dst);
         let tid = transfer_id.unwrap_or_default();
-        let total = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
-        if !tid.is_empty() {
-            let _ = transfers.begin(&tid, total, false);
-        }
-        match local_copy(&src_path, &dst_path) {
-            Ok(()) => {
-                if !tid.is_empty() {
-                    transfers.finish(&tid, None);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if !tid.is_empty() {
-                    transfers.finish(&tid, Some(err.to_string()));
-                }
-                Err(err.to_string())
-            }
-        }
+        let total = std::fs::metadata(&src_path)
+            .map(|m| if m.is_file() { m.len() } else { 0 })
+            .map_err(|err| err.to_string())?;
+        transfers.begin(&tid, total, false).map_err(|err| err.to_string())?;
+        let result = local_copy_with_hooks(
+            &src_path,
+            &dst_path,
+            overwrite.unwrap_or(false),
+            |bytes| {
+                transfers.add_loaded(&tid, bytes);
+                runtime.block_on(transfers.wait_if_paused(&tid))
+            },
+            || runtime.block_on(transfers.begin_commit(&tid)),
+        );
+        transfers.finish(&tid, result.as_ref().err().map(ToString::to_string));
+        result.map_err(|err| err.to_string())
     })
     .await
     .map_err(|e| format!("local copy task join error: {e}"))?

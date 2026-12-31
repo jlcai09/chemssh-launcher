@@ -287,7 +287,7 @@ function handleAppShortcut(event: KeyboardEvent) {
   }
   if (embedded) {
     const inTerminal = target instanceof HTMLElement && Boolean(target.closest('.xterm'))
-    if (event.key === 'F5' && !event.altKey) {
+    if (route !== 'sftp' && event.key === 'F5' && !event.altKey) {
       event.preventDefault()
       event.stopPropagation()
       window.parent.postMessage({ type: 'chemssh-shell:reload-active-tab' }, window.location.origin)

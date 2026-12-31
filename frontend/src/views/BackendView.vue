@@ -157,6 +157,7 @@ import { CopyDocument, Delete, Download, FolderOpened, Link, Refresh, Upload } f
 import { api, postJSON } from '../api'
 import { isTauriRuntime } from '../tauriBridge'
 import { createAutoScroll } from '../autoScroll'
+import { notifyProfilesChanged } from '../profileEvents'
 import { languagePreference, setLanguagePreference, systemLanguageTag, t } from '../i18n'
 import type { LanguagePreference } from '../i18n'
 import { setThemePreference, themePreference, type ThemePreference } from '../theme'
@@ -283,10 +284,9 @@ async function toggleCloseToTray(value: string | number | boolean) {
   const prev = closeToTray.value
   closeToTray.value = next
   try {
-    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
     await api('/api/ui-settings', {
-      method: 'PUT',
-      body: JSON.stringify({ ...currentSettings, close_to_tray: next })
+      method: 'PATCH',
+      body: JSON.stringify({ close_to_tray: next })
     })
     setNotice(t('backend.behaviorSaved'), 'success')
   } catch {
@@ -300,10 +300,9 @@ async function toggleConfirmCloseActive(value: string | number | boolean) {
   const prev = confirmCloseActive.value
   confirmCloseActive.value = next
   try {
-    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
     await api('/api/ui-settings', {
-      method: 'PUT',
-      body: JSON.stringify({ ...currentSettings, confirm_close_active: next })
+      method: 'PATCH',
+      body: JSON.stringify({ confirm_close_active: next })
     })
     setNotice(t('backend.behaviorSaved'), 'success')
   } catch {
@@ -317,10 +316,9 @@ async function toggleAutoCheckUpdates(value: string | number | boolean) {
   const prev = autoCheckUpdates.value
   autoCheckUpdates.value = next
   try {
-    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
     await api('/api/ui-settings', {
-      method: 'PUT',
-      body: JSON.stringify({ ...currentSettings, auto_check_updates: next })
+      method: 'PATCH',
+      body: JSON.stringify({ auto_check_updates: next })
     })
     setNotice(t('backend.updateSettingSaved'), 'success')
   } catch {
@@ -344,7 +342,22 @@ async function checkForUpdates() {
       setNotice(t('backend.upToDate'), 'info')
     }
   } catch (error) {
-    setNotice(t('backend.updateCheckFailed', { error: (error as Error).message || String(error) }), 'error')
+    const message = (error as Error).message || String(error)
+    setNotice(t('backend.updateCheckFailed', { error: message }), 'error')
+    try {
+      await ElMessageBox.confirm(
+        t('backend.updateCheckFailedPrompt', { error: message }),
+        t('backend.updateCheckFailedTitle'),
+        {
+          type: 'error',
+          confirmButtonText: t('backend.openReleaseNow'),
+          cancelButtonText: t('updater.cancel'),
+        },
+      )
+      await openLatestRelease()
+    } catch {
+      // User dismissed the dialog.
+    }
   } finally {
     checkingUpdate.value = false
   }
@@ -430,14 +443,19 @@ async function importProfiles(event: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  const text = await file.text()
-  await api('/api/backend/import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: text
-  })
-  setNotice(t('backend.configImported'), 'success')
-  await refreshAll()
+  try {
+    const text = await file.text()
+    await api('/api/backend/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: text
+    })
+    notifyProfilesChanged()
+    setNotice(t('backend.configImported'), 'success')
+    await refreshAll()
+  } catch (error) {
+    setNotice(error instanceof Error ? error.message : String(error), 'error')
+  }
 }
 
 let refreshTimer: number | undefined

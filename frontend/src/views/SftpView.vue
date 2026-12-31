@@ -713,7 +713,7 @@
             <span>{{ t('sftp.conflictApplyAll') }}</span>
           </label>
           <div class="upload-conflict-actions">
-            <el-button type="primary" @click="chooseConflict('overwrite')">{{ t('sftp.overwrite') }}</el-button>
+            <el-button v-if="conflictDialog.allowOverwrite" type="primary" @click="chooseConflict('overwrite')">{{ t('sftp.overwrite') }}</el-button>
             <el-button @click="chooseConflict('skip')">{{ t('sftp.skip') }}</el-button>
             <el-button @click="chooseConflict('suffix')">{{ t('sftp.addSuffix') }}</el-button>
             <el-button @click="chooseConflict('cancel')">{{ t('sftp.cancel') }}</el-button>
@@ -756,19 +756,24 @@ import {
 import { APIError, api, baseName, formatBytes, formatDate, joinPath, launcherToken, launcherTokenHeader, parentPath, postJSON, type FileEntry, type Profile } from '../api'
 import { canExtractName, type ArchiveFormat, type ArchiveTools } from '../archive'
 import { createAutoScroll } from '../autoScroll'
+import { planCopyRoots, type CopyRoot } from '../copyPlan'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
+import { acknowledgeFrameDisposal } from '../frameDisposal'
 import {
+  authorizeUploadOverwrite,
   collectDropUploadEntries,
   filesToUploadEntries,
   isSafeUploadRelativePath,
   normalizeUploadRelativePath,
   normalizeUploadEntries,
   setUploadDropEffect,
+  snapshotUploadFileConflicts,
   type UploadConflictAction,
   type UploadConflictResolution,
   type UploadEntry
 } from '../uploadEntries'
 import { trimPathInput } from '../pathInput'
+import { usesWindowsPaths } from '../filePaths'
 import {
   FILE_ROW_SLOT_HEIGHT,
   VIRTUAL_ROW_OVERSCAN,
@@ -784,7 +789,7 @@ import NativeDownloadList from '../NativeDownloadList.vue'
 import { downloadActive, nativeDownloads } from '../nativeDownloads'
 import { notifyDownloadBatch } from '../downloadNotifications'
 
-import { waitForTransferProgress } from '../transferProgress'
+import { isTransferCancellation, runWithUploadConcurrency, TransferCancelledError, waitForTransferProgress, type TransferProgressSnapshot } from '../transferProgress'
 import { cancelNativeDragJob, controlNativeDragJob, dragOutFiles, mergeNativeDragRows, nativeDragCanControl, nativeDragHost, nativeDragTransfer, nativeDragTransferRoots, nativeDragTransferUpdates, retainTransferHistory, subscribeNativeDragJobs, type NativeDragJob } from '../nativeDrag'
 import { onProfilesChanged } from '../profileEvents'
 
@@ -873,6 +878,7 @@ interface ConflictDialogState {
   visible: boolean
   name: string
   applyAll: boolean
+  allowOverwrite: boolean
   resolve: ((resolution: UploadConflictResolution) => void) | null
 }
 
@@ -920,6 +926,7 @@ interface RelativeTransfer<T> {
   displayPath: string
   rootName: string
   isDir: boolean
+  overwrite?: boolean
 }
 
 interface TransferItem {
@@ -939,6 +946,8 @@ interface TransferItem {
   status: TransferStatus
   error: string
   paused?: boolean
+  committing?: boolean
+  controlPending?: boolean
   cancelled?: boolean
   retrying?: boolean
   attempt?: number
@@ -1188,8 +1197,10 @@ const conflictDialog = ref<ConflictDialogState>({
   visible: false,
   name: '',
   applyAll: false,
+  allowOverwrite: true,
   resolve: null
 })
+const conflictQueue: { name: string; allowOverwrite: boolean; resolve: (result: UploadConflictResolution) => void }[] = []
 const contextMenu = ref<ContextMenuState>({
   visible: false,
   x: 0,
@@ -1402,6 +1413,30 @@ interface StoredSftpWorkspace {
 let workspaceHydrated = false
 let workspaceSaveTimer: number | null = null
 let viewDisposed = false
+const pendingRemoteDials = new Set<Promise<void>>()
+const pendingSftpCloses = new Set<Promise<unknown>>()
+let frameCleanup: Promise<void> | null = null
+
+function closeSftpFrame() {
+  if (frameCleanup) return frameCleanup
+  persistSftpWorkspace()
+  viewDisposed = true
+  cancelConflicts()
+  for (const id of queuedTransferWakers.keys()) signalTransferReady(id)
+  frameCleanup = (async () => {
+    for (const paneName of paneNames) {
+      for (const tab of panes[paneName].tabs) {
+        if (tab.kind !== 'remote' || !tab.session) continue
+        const sessionID = tab.session
+        tab.session = undefined
+        void disconnectAfterDownloads(sessionID)
+      }
+    }
+    await Promise.allSettled([...pendingRemoteDials])
+    await Promise.allSettled([...pendingSftpCloses])
+  })()
+  return frameCleanup
+}
 const connectingRemoteTabIDs = new Set<string>()
 
 function persistSftpWorkspace() {
@@ -1697,7 +1732,7 @@ function pendingRemoteTab(profile: Profile, path: string): FileTab {
   return {
     id: newID(),
     kind: 'remote',
-    title: `${profile.name || t('sftp.remote')}:${baseName(initialPath) || initialPath}`,
+    title: `${profile.name || t('sftp.remote')}:${baseName(initialPath, 'remote') || initialPath}`,
     path: initialPath,
     loadedPath: initialPath,
     entries: [],
@@ -1719,7 +1754,7 @@ function tabTitle(tab: FileTab) {
 }
 
 function tabLabel(tab: FileTab) {
-  const name = baseName(tab.path) || tab.path
+  const name = baseName(tab.path, tab.kind) || tab.path
   if (tab.kind === 'local') return `${t('sftp.local')}:${name}`
   return `${tab.profileName || t('sftp.remote')}:${name}`
 }
@@ -1824,9 +1859,13 @@ function finishTransferItem(item: TransferItem, status: TransferStatus, error = 
   target.error = error
   target.endedAt = Date.now()
   target.paused = false
+  target.committing = false
   target.retrying = false
+  signalTransferReady(target.id)
   target.attempt = 0
-  if (status === 'error' && /(cancel|取消)/i.test(error)) target.cancelled = true
+  if (status === 'error' && (error === t('sftp.transferCancelled') || isTransferCancellation(new Error(error)))) {
+    target.cancelled = true
+  }
   if (status === 'done' && target.total > 0) target.loaded = target.total
   if (target.parentID) syncTransferGroup(target.parentID)
   touchTransferItems()
@@ -2046,7 +2085,9 @@ async function withHostKey<T>(path: string, payload: Record<string, unknown>) {
   } catch (error) {
     const hostKey = hostKeyFromError(error)
     if (!hostKey) throw error
+    if (viewDisposed) throw 'cancel'
     const trust = await confirmHostKey(hostKey)
+    if (viewDisposed) throw 'cancel'
     return await postJSON<T>(path, { ...payload, ...trust })
   }
 }
@@ -2294,8 +2335,20 @@ function toggleSort(paneName: PaneName, key: SortKey) {
 }
 
 function selectedEntries(paneName: PaneName) {
-  return activeTab(paneName)?.selected || []
+  const tab = activeTab(paneName)
+  const filter = paneFilters[paneName].trim().toLowerCase()
+  return tab?.selected.filter(entry => (tab.showHidden || !entry.name.startsWith('.')) &&
+    (!filter || entry.name.toLowerCase().includes(filter))) || []
 }
+
+watch(() => [paneFilters.left, paneFilters.right], () => {
+  for (const paneName of paneNames) {
+    const tab = activeTab(paneName)
+    if (!tab) continue
+    tab.selected = selectedEntries(paneName)
+    if (!tab.selected.some(entry => entry.path === tab.anchorPath)) tab.anchorPath = ''
+  }
+})
 
 function isSelected(paneName: PaneName, entry: FileEntry) {
   return selectedEntries(paneName).some(item => item.path === entry.path)
@@ -2605,8 +2658,15 @@ async function openLocalTab(paneName: PaneName, path: string) {
   await loadTab(paneName, tabByID(paneName, tab.id))
 }
 
-async function connectRemoteTab(tabID: string, profile: Profile, options: { silent?: boolean } = {}) {
-  if (connectingRemoteTabIDs.has(tabID)) return
+function connectRemoteTab(tabID: string, profile: Profile, options: { silent?: boolean } = {}) {
+  const pending = connectRemoteTabImpl(tabID, profile, options)
+  pendingRemoteDials.add(pending)
+  void pending.then(() => pendingRemoteDials.delete(pending), () => pendingRemoteDials.delete(pending))
+  return pending
+}
+
+async function connectRemoteTabImpl(tabID: string, profile: Profile, options: { silent?: boolean }) {
+  if (viewDisposed || connectingRemoteTabIDs.has(tabID)) return
   const initial = locateTab(tabID)
   if (!initial || initial.tab.session) return
   connectingRemoteTabIDs.add(tabID)
@@ -2699,9 +2759,13 @@ async function openProfileTab(profileID: string, requestedPath = '', forceNew = 
 }
 
 function handleShellMessage(event: MessageEvent) {
-  if (event.origin !== window.location.origin) return
+  if (window.parent === window || event.source !== window.parent || event.origin !== window.location.origin) return
   const data = event.data as { type?: string; profile?: unknown; path?: unknown; forceNew?: unknown } | null
-  if (!data || data.type !== 'chemssh-sftp:open-profile') return
+  if (data?.type === 'chemssh-shell:dispose-tab' && event.ports[0]) {
+    acknowledgeFrameDisposal(event.ports[0], closeSftpFrame)
+    return
+  }
+  if (viewDisposed || !data || data.type !== 'chemssh-sftp:open-profile') return
   void openProfileTab(String(data.profile || ''), String(data.path || ''), data.forceNew === true)
 }
 
@@ -2723,7 +2787,11 @@ async function closeTab(paneName: PaneName, tabID: string) {
 }
 
 function disconnectAfterDownloads(sessionId: string) {
-  void nativeDownloads.waitForSession(sessionId).then(() => postJSON('/api/sftp/disconnect', { session: sessionId })).catch(() => undefined)
+  const pending = nativeDownloads.waitForSession(sessionId)
+    .then(() => postJSON('/api/sftp/disconnect', { session: sessionId })).catch(() => undefined)
+  pendingSftpCloses.add(pending)
+  void pending.then(() => pendingSftpCloses.delete(pending))
+  return pending
 }
 
 async function closeAllTabs(paneName: PaneName) {
@@ -3758,7 +3826,7 @@ function transferControlTargets(item: TransferItem | null) {
 
 function transferCanControl(item: TransferItem) {
   if (item.nativeDragOwnerID && !item.nativeDragID) return false
-  return !item.serverSide && (!item.nativeDragState || nativeDragCanControl(item.nativeDragState))
+  return !item.serverSide && !item.controlPending && !item.committing && (!item.nativeDragState || nativeDragCanControl(item.nativeDragState))
 }
 
 function canPauseTransfer(item: TransferItem | null) {
@@ -3770,7 +3838,8 @@ function canResumeTransfer(item: TransferItem | null) {
 }
 
 function canCancelTransfer(item: TransferItem | null) {
-  return transferControlTargets(item).some(target => target.status === 'running' && transferCanControl(target))
+  return selectedTransferTargets(item).some(target => target.enumerating && pipelineRuns.has(target.id)) ||
+    transferControlTargets(item).some(target => target.status === 'running' && transferCanControl(target))
 }
 
 function canRetryTransfer(item: TransferItem | null) {
@@ -3787,7 +3856,6 @@ async function runTransferContextAction(action: 'pause' | 'resume' | 'cancel' | 
     return target.status === 'running'
   })
   closeTransferContextMenu()
-  if (targets.length === 0) return
   if (action === 'retry') {
     // Sequential on purpose: parallel retries would hammer the same SSH peer
     // while the connection pool is still recovering.
@@ -3801,30 +3869,28 @@ async function runTransferContextAction(action: 'pause' | 'resume' | 'cancel' | 
       if (selected.isGroup) cancelPipelineRun(selected.id)
     }
   }
-  // Apply the action locally first: the backend acknowledgement can be queued
-  // behind busy transfer connections, and a row that keeps saying "estimating"
-  // while the request waits is exactly the stuck state the user cannot escape.
   const controlRequests: Promise<void>[] = []
   for (const target of targets) {
     if (target.nativeDragID) {
-      // Host events are authoritative, including pause-vs-delivery races.
       controlRequests.push(controlNativeDragJob(target.nativeDragID, action)
         .then(() => undefined)
         .catch(error => { ElMessage.error(error instanceof Error ? error.message : t('sftp.dragOutFailed')) }))
       continue
     }
-    if (action === 'pause') {
-      target.paused = true
-    } else if (action === 'resume') {
-      target.paused = false
+    if (!runningTransferIDs.has(target.id)) {
+      // The backend has not registered this file yet. Any control is strictly
+      // local until its worker claims it.
+      target.paused = action === 'pause'
+      if (action === 'cancel') {
+        target.cancelled = true
+        finishTransferItem(target, 'error', t('sftp.transferCancelled'))
+      }
+      signalTransferReady(target.id)
     } else {
-      target.paused = false
-      target.cancelled = true
-      target.retrying = false
-      finishTransferItem(target, 'error', t('sftp.transferCancelled'))
+      target.controlPending = true
+      controlRequests.push(sendTransferControl(target, action))
     }
     if (target.parentID) syncTransferGroup(target.parentID)
-    controlRequests.push(sendTransferControl(target.id, action))
   }
   for (const selected of selectedTransferTargets(item)) {
     if (selected.isGroup) syncTransferGroup(selected.id)
@@ -3835,29 +3901,65 @@ async function runTransferContextAction(action: 'pause' | 'resume' | 'cancel' | 
   await Promise.all(controlRequests)
 }
 
-// Bounded control request: each attempt gets a short deadline, and a couple of
-// retries cover the moment when every browser connection is busy. The UI has
-// already applied the action, so a slow delivery never blocks the menu.
-async function sendTransferControl(id: string, action: 'pause' | 'resume' | 'cancel') {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (attempt > 0) await new Promise(resolve => window.setTimeout(resolve, 400 * attempt))
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), TRANSFER_CONTROL_TIMEOUT_MS)
-    try {
-      await api<{ ok: boolean }>('/api/transfer-control', {
-        method: 'POST',
-        body: JSON.stringify({ id, action }),
-        signal: controller.signal
-      })
-      return
-    } catch (error) {
-      if (attempt === 2) {
-        const message = error instanceof Error ? error.message : String(error)
-        log(`${action} ${id}: ${message}`)
+const runningTransferIDs = new Set<string>()
+const queuedTransferWakers = new Map<string, () => void>()
+
+function signalTransferReady(id: string) {
+  const wake = queuedTransferWakers.get(id)
+  queuedTransferWakers.delete(id)
+  wake?.()
+}
+
+async function waitForQueuedTransfer(item: TransferItem) {
+  const current = currentTransferItem(item)
+  while (!viewDisposed && current.status === 'running' && current.paused && !current.cancelled) {
+    await new Promise<void>(resolve => queuedTransferWakers.set(current.id, resolve))
+  }
+  return !viewDisposed && current.status === 'running' && !current.cancelled
+}
+
+function applyTransferSnapshot(item: TransferItem, progress: TransferProgressSnapshot) {
+  const target = currentTransferItem(item)
+  target.paused = progress.paused
+  target.cancelled = progress.cancelled
+  target.committing = Boolean(progress.committing)
+  target.retrying = Boolean(progress.retrying) && !progress.done
+  target.attempt = progress.attempt || 0
+  target.maxAttempts = progress.max_attempts || 0
+  updateTransferItem(target, progress.loaded, progress.total || target.total)
+}
+
+// Active operations can reject a cancel during commit; render only authoritative
+// snapshots, never turn a completed file into an optimistically cancelled one.
+async function sendTransferControl(item: TransferItem, action: 'pause' | 'resume' | 'cancel') {
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise(resolve => window.setTimeout(resolve, 400 * attempt))
+      if (currentTransferItem(item).status !== 'running') return
+      const controller = new AbortController()
+      const timer = window.setTimeout(() => controller.abort(), TRANSFER_CONTROL_TIMEOUT_MS)
+      try {
+        const progress = await api<TransferProgressSnapshot>('/api/transfer-control', {
+          method: 'POST',
+          body: JSON.stringify({ id: item.id, action }),
+          signal: controller.signal
+        })
+        if (currentTransferItem(item).status === 'running' && typeof progress?.done === 'boolean') {
+          applyTransferSnapshot(item, progress)
+        }
+        return
+      } catch (error) {
+        if (attempt === 2) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`${action} ${item.id}: ${message}`)
+        }
+      } finally {
+        window.clearTimeout(timer)
       }
-    } finally {
-      window.clearTimeout(timer)
     }
+  } finally {
+    currentTransferItem(item).controlPending = false
+    touchTransferItems()
   }
 }
 
@@ -3959,6 +4061,7 @@ async function deleteSelected(paneName: PaneName) {
     ElMessage.warning(t('sftp.selectFirst'))
     return
   }
+  const sessionID = tab.session
   if (tab.kind === 'remote') {
     const directories = selected.filter(entry => entry.is_dir && !entry.is_symlink)
     if (directories.length > 0) {
@@ -4005,11 +4108,12 @@ async function deleteSelected(paneName: PaneName) {
   deletingPanes.add(paneName)
   try {
     for (const entry of selected) {
+      if (viewDisposed || locateTab(tab.id)?.tab !== tab || tab.session !== sessionID) break
       if (tab.kind === 'local') {
         await postJSON('/api/local/delete', { path: entry.path })
         log(t('sftp.logTrash', { path: entry.path }))
       } else {
-        await postJSON('/api/sftp/delete', { session: tab.session, path: entry.path })
+        await postJSON('/api/sftp/delete', { session: sessionID, path: entry.path })
         log(t('sftp.logDeleted', { path: entry.path }))
       }
     }
@@ -4084,16 +4188,27 @@ async function transferBetweenTabs(
   targetPane: PaneName,
   targetPathOverride?: string
 ) {
-  const targetBasePath = targetPathOverride || target.path
-  if (await tryServerSideCopy(source, target, entries, targetBasePath)) {
-    await loadTab(targetPane, target)
+  const targetBasePath = targetPathOverride || target.loadedPath || target.path
+  const originalSource = { ...source }
+  const originalTarget = { ...target }
+  const counters = { invalid: 0, renamed: 0 }
+  // Resolve names and consent once. A transport fallback must not reinterpret
+  // the source basename, ask about another path, or carry consent to a new path.
+  const roots = await resolveTransferRoots(entries, originalTarget, targetBasePath, counters)
+  if (!roots) return
+  if (roots.length === 0) {
+    reportTransferNormalization(counters)
     return
   }
-  const counters = { invalid: 0, renamed: 0 }
-  const roots = await resolveTransferRoots(entries, target, targetBasePath, counters)
-  if (!roots || roots.length === 0) return
-  await runTransferPipeline(source, target, roots, targetPane, targetBasePath, counters)
-  await loadTab(targetPane, target)
+  if (!(await tryServerSideCopy(originalSource, originalTarget, roots, targetBasePath))) {
+    await runTransferPipeline(originalSource, originalTarget, roots, targetPane, targetBasePath, counters)
+  } else {
+    reportTransferNormalization(counters)
+  }
+  const located = locateTab(target.id)
+  if (!viewDisposed && located?.tab.session === originalTarget.session && located) {
+    await loadTab(located.pane, located.tab)
+  }
 }
 
 // Root names are resolved against the target's top level before enumeration so
@@ -4104,54 +4219,36 @@ async function resolveTransferRoots(
   target: FileTab,
   targetBasePath: string,
   counters: { invalid: number; renamed: number }
-): Promise<{ entry: FileEntry; rootName: string }[] | null> {
-  const topLevelItems = new Map((await listTabDirectory(target, targetBasePath)).entries.map(entry => [entry.name, entry] as const))
-  const resolved: { entry: FileEntry; rootName: string }[] = []
-  let applyAllAction: UploadConflictAction | null = null
-  for (const entry of entries) {
-    const original = sanitizeTransferRelativePath(entry.name)
-    const rootName = normalizeUploadRelativePath(original)
-    if (!rootName || !isSafeUploadRelativePath(rootName)) {
+): Promise<CopyRoot<FileEntry>[] | null> {
+  const nameKey = (name: string) => usesWindowsPaths(targetBasePath, target.kind) ? name.toLowerCase() : name
+  const listing = await listTabDirectory(target, targetBasePath)
+  const candidates = entries.flatMap(entry => {
+    const rootName = normalizeUploadRelativePath(entry.name)
+    if (!rootName || !isSafeUploadRelativePath(rootName) || rootName.includes('/')) {
       counters.invalid += 1
-      continue
+      return []
     }
-    if (rootName !== original) counters.renamed += 1
-    const existing = topLevelItems.get(rootName) ?? null
-    let action: UploadConflictAction = 'overwrite'
-    if (existing) {
-      const resolution: UploadConflictResolution = applyAllAction
-        ? { action: applyAllAction, applyAll: true }
-        : await promptConflict(rootName)
-      if (resolution.applyAll) applyAllAction = resolution.action
-      action = resolution.action
-    }
-    if (action === 'cancel') return null
-    if (action === 'skip') continue
-    const finalRootName = action === 'suffix' ? uniqueSuffixedName(rootName, topLevelItems) : rootName
-    topLevelItems.set(finalRootName, {
-      name: finalRootName,
-      path: joinPath(targetBasePath, finalRootName, target.kind),
-      is_dir: entry.is_dir,
-      size: 0,
-      mode: '',
-      mod_time: ''
-    })
-    resolved.push({ entry, rootName: finalRootName })
-  }
-  return resolved
+    if (rootName !== entry.name) counters.renamed += 1
+    return [{ entry, name: rootName }]
+  })
+  return planCopyRoots(candidates, listing.entries, nameKey,
+    name => promptConflict(joinPath(targetBasePath, name, target.kind)),
+    name => new Error(t('sftp.uploadPathCollision', { name })))
+}
+
+function reportTransferNormalization(counters: { invalid: number; renamed: number }) {
+  if (counters.invalid > 0) ElMessage.error(t('sftp.skippedUnsafe', { count: counters.invalid }))
+  if (counters.renamed > 0) ElMessage.info(t('sftp.renamedSpaces', { count: counters.renamed }))
 }
 
 type PipelineJob =
-  | { isDir: true; entry: FileEntry; relativePath: string; rootName: string }
+  | { isDir: true; entry: FileEntry; relativePath: string; rootName: string; mergeExisting: boolean }
   | { isDir: false; task: RelativeTransfer<FileEntry>; item: TransferItem }
 
-const pipelineRuns = new Map<string, { cancelled: boolean; wake: () => void }>()
+const pipelineRuns = new Map<string, () => void>()
 
 function cancelPipelineRun(groupID: string) {
-  const run = pipelineRuns.get(groupID)
-  if (!run) return
-  run.cancelled = true
-  run.wake()
+  pipelineRuns.get(groupID)?.()
 }
 
 // Files transfer as soon as enumeration discovers them; the workers share one
@@ -4161,12 +4258,12 @@ function cancelPipelineRun(groupID: string) {
 async function runTransferPipeline(
   source: FileTab,
   target: FileTab,
-  roots: { entry: FileEntry; rootName: string }[],
+  roots: CopyRoot<FileEntry>[],
   targetPane: PaneName,
   targetBasePath: string,
   counters: { invalid: number; renamed: number }
 ) {
-  const run = { cancelled: false, wake: () => {} }
+  const cancelledRoots = new Set<string>()
   let aborted = false
   let abortReason = ''
   const groups = new Map<string, TransferItem>()
@@ -4177,7 +4274,6 @@ async function runTransferPipeline(
   let pending = 0
   const waiters: (() => void)[] = []
   const wake = () => { waiters.splice(0).forEach(waiter => waiter()) }
-  run.wake = wake
   const enqueue = (job: PipelineJob) => {
     queue.push(job)
     pending += 1
@@ -4209,9 +4305,9 @@ async function runTransferPipeline(
     enqueue({ isDir: false, task, item })
   }
 
-  for (const { entry, rootName } of roots) {
+  for (const { entry, rootName, overwrite } of roots) {
     if (!entry.is_dir) {
-      enqueueFileTask({ payload: entry, relativePath: rootName, displayPath: rootName, rootName, isDir: false }, null)
+      enqueueFileTask({ payload: entry, relativePath: rootName, displayPath: rootName, rootName, isDir: false, overwrite }, null)
       continue
     }
     const group = createTransferItem({
@@ -4227,14 +4323,17 @@ async function runTransferPipeline(
     })
     group.enumerating = true
     groups.set(rootName, group)
-    pipelineRuns.set(group.id, run)
+    pipelineRuns.set(group.id, () => {
+      cancelledRoots.add(rootName)
+      wake()
+    })
     rootPending.set(rootName, 1)
-    enqueue({ isDir: true, entry, relativePath: rootName, rootName })
+    enqueue({ isDir: true, entry, relativePath: rootName, rootName, mergeExisting: overwrite })
   }
 
   const nextJob = async (): Promise<PipelineJob | null> => {
     for (;;) {
-      if (run.cancelled || aborted) return null
+      if (aborted || viewDisposed) return null
       const job = queue.shift()
       if (job) return job
       if (pending === 0) return null
@@ -4244,18 +4343,38 @@ async function runTransferPipeline(
 
   const processDir = async (job: Extract<PipelineJob, { isDir: true }>) => {
     const group = groups.get(job.rootName) ?? null
+    if (viewDisposed || cancelledRoots.has(job.rootName)) return
     if (relativeDepth(job.relativePath) >= TRANSFER_MAX_DEPTH) {
       abortRun(t('sftp.maxDepth', { max: TRANSFER_MAX_DEPTH, path: job.entry.path }))
       return
     }
     let listing: { path: string; entries: FileEntry[] }
+    const key = (name: string) => usesWindowsPaths(targetBasePath, target.kind) ? name.toLowerCase() : name
+    const existingChildren = new Map<string, FileEntry>()
     try {
       listing = await listTabDirectory(source, job.entry.path)
+      if (job.mergeExisting) {
+        const targetDir = joinPath(targetBasePath, job.relativePath, target.kind)
+        for (const child of (await listTabDirectory(target, targetDir)).entries) {
+          existingChildren.set(key(child.name), child)
+        }
+      }
     } catch (error) {
       abortRun((error as Error).message)
       return
     }
-    if (run.cancelled || aborted) return
+    if (cancelledRoots.has(job.rootName) || aborted || viewDisposed) return
+    const childTargets = new Set<string>()
+    for (const child of listing.entries) {
+      const childPath = normalizeUploadRelativePath(`${job.relativePath}/${child.name}`)
+      if (!childPath || !isSafeUploadRelativePath(childPath)) continue
+      const targetKey = key(childPath)
+      if (childTargets.has(targetKey)) {
+        abortRun(t('sftp.uploadPathCollision', { name: childPath }))
+        return
+      }
+      childTargets.add(targetKey)
+    }
     let produced = 0
     const childDirs: Extract<PipelineJob, { isDir: true }>[] = []
     for (const child of listing.entries) {
@@ -4266,11 +4385,16 @@ async function runTransferPipeline(
         continue
       }
       if (relativePath !== clean) counters.renamed += 1
+      // An approved directory merge can replace known corresponding entries,
+      // not an unlisted file that appears while the file is being copied.
+      const targetName = relativePath.split('/').at(-1) || ''
+      const existing = existingChildren.get(key(targetName))
+      const overwrite = targetName === child.name && !!existing && !existing.is_symlink && existing.is_dir === child.is_dir
       if (child.is_dir) {
         rootPending.set(job.rootName, (rootPending.get(job.rootName) ?? 0) + 1)
-        childDirs.push({ isDir: true, entry: child, relativePath, rootName: job.rootName })
+        childDirs.push({ isDir: true, entry: child, relativePath, rootName: job.rootName, mergeExisting: overwrite })
       } else {
-        enqueueFileTask({ payload: child, relativePath, displayPath: relativePath, rootName: job.rootName, isDir: false }, group)
+        enqueueFileTask({ payload: child, relativePath, displayPath: relativePath, rootName: job.rootName, isDir: false, overwrite }, group)
       }
       produced += 1
     }
@@ -4290,7 +4414,8 @@ async function runTransferPipeline(
 
   const processFile = async (job: Extract<PipelineJob, { isDir: false }>) => {
     const item = currentTransferItem(job.item)
-    if (item.cancelled || item.status !== 'running') {
+    if (cancelledRoots.has(job.task.rootName) || !(await waitForQueuedTransfer(item))) {
+      if (item.status === 'running') finishTransferItem(item, 'error', t('sftp.transferCancelled'))
       if (item.parentID) syncTransferGroup(item.parentID)
       return
     }
@@ -4300,7 +4425,7 @@ async function runTransferPipeline(
       await runFileTransfer(source, target, job.task, item, targetBasePath, false)
     } catch (error) {
       finishTransferItem(item, 'error', (error as Error).message)
-      if (!isTransferCancelledError(error)) abortRun((error as Error).message)
+      if (!item.cancelled && !isTransferCancellation(error)) abortRun((error as Error).message)
       else log(t('sftp.logTransferCancelled', { path: job.task.displayPath }))
     } finally {
       processing.delete(item)
@@ -4334,33 +4459,31 @@ async function runTransferPipeline(
 
   await Promise.all(Array.from({ length: UPLOAD_CONCURRENCY }, worker))
 
-  if (run.cancelled) {
-    for (const item of itemsByTask.values()) {
-      const current = currentTransferItem(item)
-      if (current.status === 'running') finishTransferItem(current, 'error', t('sftp.transferCancelled'))
-    }
-  }
-  for (const group of groups.values()) {
+  for (const [rootName, group] of groups) {
     pipelineRuns.delete(group.id)
     group.enumerating = false
     if (group.status !== 'running') continue
-    if (run.cancelled) finishTransferItem(group, 'error', t('sftp.transferCancelled'))
+    if (cancelledRoots.has(rootName) || viewDisposed) finishTransferItem(group, 'error', t('sftp.transferCancelled'))
     else if (aborted) finishTransferItem(group, 'error', abortReason)
   }
   finishEmptyTransferGroups(groups)
-  if (counters.invalid > 0) ElMessage.error(t('sftp.skippedUnsafe', { count: counters.invalid }))
-  if (counters.renamed > 0) ElMessage.info(t('sftp.renamedSpaces', { count: counters.renamed }))
+  reportTransferNormalization(counters)
 }
 
 // tryServerSideCopy pastes entries with the remote `cp` command when both tabs
 // reach the same server. It returns true when the paste was handled here, and
 // false when the caller should stream the files the usual way.
-async function tryServerSideCopy(source: FileTab, target: FileTab, entries: FileEntry[], targetBasePath: string) {
+async function tryServerSideCopy(
+  source: FileTab,
+  target: FileTab,
+  roots: CopyRoot<FileEntry>[],
+  targetBasePath: string
+) {
   if (source.kind !== 'remote' || target.kind !== 'remote') return false
-  if (!source.session || !target.session || entries.length === 0) return false
-  // A name the streamed path would rewrite cannot be mapped one to one onto cp,
-  // so let that path report it.
-  if (entries.some(entry => !entry.name || normalizeUploadRelativePath(entry.name) !== entry.name || !isSafeUploadRelativePath(entry.name))) return false
+  if (!source.session || !target.session || roots.length === 0) return false
+  // The optimized path publishes only new roots; approved replacements and
+  // directory merges use the exact same plan through the streamed path.
+  if (roots.some(root => root.overwrite)) return false
 
   let support: ServerCopySupport = { supported: false }
   try {
@@ -4374,28 +4497,11 @@ async function tryServerSideCopy(source: FileTab, target: FileTab, entries: File
   }
   if (!support.supported) return false
 
-  const topLevel = new Map((await listTabDirectory(target, targetBasePath)).entries.map(entry => [entry.name, entry] as const))
-  const prepared: { entry: FileEntry; relativePath: string; targetPath: string }[] = []
-  let applyAllAction: UploadConflictAction | null = null
-  for (const entry of entries) {
-    const existing = topLevel.get(entry.name) ?? null
-    let action: UploadConflictAction = 'overwrite'
-    if (existing) {
-      const resolution: UploadConflictResolution = applyAllAction
-        ? { action: applyAllAction, applyAll: true }
-        : await promptConflict(entry.name)
-      if (resolution.applyAll) applyAllAction = resolution.action
-      action = resolution.action
-    }
-    if (action === 'cancel') return true
-    if (action === 'skip') continue
-    const relativePath = action === 'suffix' ? uniqueSuffixedName(entry.name, topLevel) : entry.name
-    const targetPath = joinPath(targetBasePath, relativePath, target.kind)
-    topLevel.set(relativePath, { name: relativePath, path: targetPath, is_dir: entry.is_dir, size: 0, mode: '', mod_time: '' })
-    // Pasting an entry onto itself would only make cp abort with "same file".
-    if (targetPath === entry.path) continue
-    prepared.push({ entry, relativePath, targetPath })
-  }
+  const prepared = roots.map(({ entry, rootName: relativePath }) => ({
+    entry,
+    relativePath,
+    targetPath: joinPath(targetBasePath, relativePath, target.kind)
+  })).filter(item => item.targetPath !== item.entry.path)
   if (prepared.length === 0) return true
 
   const transferBySource = new Map<string, TransferItem>()
@@ -4466,10 +4572,6 @@ function finishEmptyTransferGroups(groups: Map<string, TransferItem>) {
   }
 }
 
-function isTransferCancelledError(error: unknown) {
-  return error instanceof Error && /(cancel|取消)/i.test(error.message)
-}
-
 async function runFileTransfer(source: FileTab, target: FileTab, task: RelativeTransfer<FileEntry>, item: TransferItem, targetBasePath: string, resume: boolean) {
   await runWithTransferProgress(item, item.id, () => transferFileTask(source, target, task, targetBasePath, item.id, resume))
   finishTransferItem(item, 'done')
@@ -4494,7 +4596,8 @@ async function retryFileTransfer(source: FileTab, target: FileTab, task: Relativ
   } catch (error) {
     finishTransferItem(current, 'error', (error as Error).message)
   }
-  if (activeTab(targetPane) === target) await loadTab(targetPane, target)
+  const located = locateTab(target.id)
+  if (located?.pane === targetPane && located.tab.session === target.session) await loadTab(located.pane, located.tab)
 }
 
 function abortQueuedTransfers(items: Map<RelativeTransfer<FileEntry>, TransferItem>, reason: string, skip?: Set<TransferItem>) {
@@ -4507,12 +4610,13 @@ function abortQueuedTransfers(items: Map<RelativeTransfer<FileEntry>, TransferIt
 }
 
 async function transferFileTask(source: FileTab, target: FileTab, task: RelativeTransfer<FileEntry>, targetBasePath: string, transferID: string, resume = false) {
+  const overwrite = task.overwrite === true
   if (source.kind === 'local' && target.kind === 'local') {
-    await postJSON('/api/local/copy', { source_path: task.payload.path, target_path: targetBasePath, relative_path: task.relativePath, transfer_id: transferID, resume })
+    await postJSON('/api/local/copy', { source_path: task.payload.path, target_path: targetBasePath, relative_path: task.relativePath, transfer_id: transferID, resume, overwrite })
   } else if (source.kind === 'local' && target.kind === 'remote') {
-    await postJSON('/api/sftp/upload-local', { session: target.session, path: targetBasePath, local_path: task.payload.path, relative_path: task.relativePath, transfer_id: transferID, resume })
+    await postJSON('/api/sftp/upload-local', { session: target.session, path: targetBasePath, local_path: task.payload.path, relative_path: task.relativePath, transfer_id: transferID, resume, overwrite })
   } else if (source.kind === 'remote' && target.kind === 'local') {
-    await postJSON('/api/sftp/download-local', { session: source.session, path: task.payload.path, local_path: targetBasePath, relative_path: task.relativePath, transfer_id: transferID, resume })
+    await postJSON('/api/sftp/download-local', { session: source.session, path: task.payload.path, local_path: targetBasePath, relative_path: task.relativePath, transfer_id: transferID, resume, overwrite })
   } else {
     await postJSON('/api/sftp/copy-remote', {
       source_session: source.session,
@@ -4521,13 +4625,17 @@ async function transferFileTask(source: FileTab, target: FileTab, task: Relative
       target_path: targetBasePath,
       relative_path: task.relativePath,
       transfer_id: transferID,
-      resume
+      resume,
+      overwrite
     })
   }
 }
 
 async function prepareRelativeTransfers<T>(tasks: RelativeTransfer<T>[], target: FileTab, targetBasePath: string) {
-  const topLevelItems = new Map((await listTabDirectory(target, targetBasePath)).entries.map(entry => [entry.name, entry] as const))
+  const rootEntries = (await listTabDirectory(target, targetBasePath)).entries
+  const topLevelItems = new Map(rootEntries.map(entry => [entry.name, entry] as const))
+  const existingFiles = await snapshotUploadFileConflicts(tasks.filter(task => !task.isDir).map(task => task.relativePath), rootEntries,
+    async path => (await listTabDirectory(target, joinPath(targetBasePath, path, target.kind))).entries)
   const resolved: RelativeTransfer<T>[] = []
   let applyAllAction: UploadConflictAction | null = null
   const groups = new Map<string, RelativeTransfer<T>[]>()
@@ -4539,15 +4647,17 @@ async function prepareRelativeTransfers<T>(tasks: RelativeTransfer<T>[], target:
     else groups.set(rootName, [{ ...task, rootName }])
   }
 
+  const reserved = new Set([...topLevelItems.keys(), ...groups.keys()])
   for (const [rootName, group] of groups) {
-    const isFolderTransfer = group.some(task => task.isDir || task.relativePath.includes('/'))
-    const existing = topLevelItems.get(rootName) ?? null
-    let action: UploadConflictAction = 'overwrite'
+    const existing = topLevelItems.get(rootName)
+    const folder = group.some(task => task.isDir || task.relativePath.includes('/'))
+    let action: UploadConflictAction | null = null
 
     if (existing) {
-      const resolution: UploadConflictResolution = applyAllAction
+      const allowOverwrite = !existing.is_symlink && existing.is_dir === folder
+      const resolution: UploadConflictResolution = applyAllAction && (applyAllAction !== 'overwrite' || allowOverwrite)
         ? { action: applyAllAction, applyAll: true }
-        : await promptConflict(rootName)
+        : await promptConflict(joinPath(targetBasePath, rootName, target.kind), allowOverwrite)
       if (resolution.applyAll) applyAllAction = resolution.action
       action = resolution.action
     }
@@ -4555,46 +4665,58 @@ async function prepareRelativeTransfers<T>(tasks: RelativeTransfer<T>[], target:
     if (action === 'cancel') return { tasks: [], cancelled: true }
     if (action === 'skip') continue
 
-    const finalRootName = action === 'suffix' ? uniqueSuffixedName(rootName, topLevelItems) : rootName
+    let finalRootName = rootName
+    if (action === 'suffix') {
+      do { finalRootName += '.new' } while (reserved.has(finalRootName))
+      reserved.add(finalRootName)
+    }
     for (const task of group) {
       const suffix = task.relativePath === rootName ? '' : task.relativePath.slice(rootName.length)
       const relativePath = `${finalRootName}${suffix}`
-      resolved.push({ ...task, relativePath, displayPath: relativePath, rootName: finalRootName })
+      resolved.push({
+        ...task, relativePath, displayPath: relativePath, rootName: finalRootName,
+        overwrite: action === 'overwrite' && existingFiles.has(relativePath)
+      })
     }
-    topLevelItems.set(finalRootName, {
-      name: finalRootName,
-      path: joinPath(targetBasePath, finalRootName, target.kind),
-      is_dir: isFolderTransfer,
-      size: 0,
-      mode: '',
-      mod_time: ''
-    })
   }
 
   return { tasks: resolved, cancelled: false }
 }
 
-function promptConflict(name: string) {
+function showNextConflict() {
+  if (viewDisposed || conflictDialog.value.resolve) return
+  const next = conflictQueue.shift()
+  if (next) conflictDialog.value = { ...next, visible: true, applyAll: false }
+}
+
+function promptConflict(name: string, allowOverwrite = true) {
   return new Promise<UploadConflictResolution>(resolve => {
-    conflictDialog.value = {
-      visible: true,
-      name,
-      applyAll: false,
-      resolve
+    if (viewDisposed) {
+      resolve({ action: 'cancel', applyAll: false })
+      return
     }
+    conflictQueue.push({ name, allowOverwrite, resolve })
+    showNextConflict()
   })
 }
 
 function chooseConflict(action: UploadConflictAction) {
   const dialog = conflictDialog.value
-  if (!dialog.resolve) return
-  dialog.resolve({ action, applyAll: dialog.applyAll })
+  if (!dialog.resolve || (action === 'overwrite' && !dialog.allowOverwrite)) return
   conflictDialog.value = {
     visible: false,
     name: '',
+    allowOverwrite: true,
     applyAll: false,
     resolve: null
   }
+  dialog.resolve({ action, applyAll: dialog.applyAll })
+  showNextConflict()
+}
+
+function cancelConflicts() {
+  if (conflictDialog.value.resolve) chooseConflict('cancel')
+  for (const pending of conflictQueue.splice(0)) pending.resolve({ action: 'cancel', applyAll: false })
 }
 
 async function listTabDirectory(tab: FileTab, path: string) {
@@ -4634,19 +4756,20 @@ async function ensureRemoteDirectories(tab: FileTab, tasks: { relativePath: stri
 }
 
 function sanitizeTransferRelativePath(relativePath: string) {
-  return relativePath.replace(/\\/g, '/').split('/').filter(part => part && part !== '.' && part !== '..').join('/')
+  return relativePath.split('/').filter(part => part && part !== '.' && part !== '..').join('/')
 }
 
-function uniqueSuffixedName(name: string, existing: Map<string, FileEntry>) {
+function uniqueSuffixedName(name: string, existing: Map<string, FileEntry>, nameKey = (value: string) => value) {
   let candidate = `${name}.new`
-  while (existing.has(candidate)) candidate = `${candidate}.new`
+  while (existing.has(nameKey(candidate))) candidate = `${candidate}.new`
   return candidate
 }
 
 function canDownload(paneName: PaneName) {
   const tab = activeTab(paneName)
   if (tab?.kind !== 'remote') return false
-  return isTauriRuntime() ? tab.selected.some(entry => !entry.is_dir) : tab.selected.length === 1 && !tab.selected[0].is_dir
+  const selected = selectedEntries(paneName)
+  return isTauriRuntime() ? selected.some(entry => !entry.is_dir) : selected.length === 1 && !selected[0].is_dir
 }
 
 function renameSelected(paneName: PaneName) {
@@ -4727,6 +4850,7 @@ async function writeClipboard(value: string) {
 async function renameEntry(paneName: PaneName, entry: FileEntry) {
   const tab = activeTab(paneName)
   if (!tab) return
+  const sessionID = tab.session
   let result: { value: string }
   try {
     result = await ElMessageBox.prompt(t('sftp.renamePrompt'), t('sftp.renameTitle', { name: entry.name }), {
@@ -4739,13 +4863,14 @@ async function renameEntry(paneName: PaneName, entry: FileEntry) {
   } catch {
     return
   }
+  if (viewDisposed || locateTab(tab.id)?.tab !== tab || tab.session !== sessionID) return
   const newName = result.value.trim()
   if (!newName || newName === entry.name) return
   const newPath = joinPath(parentPath(entry.path, tab.kind), newName, tab.kind)
   if (tab.kind === 'local') {
     await postJSON('/api/local/rename', { path: entry.path, new_path: newPath })
   } else {
-    await postJSON('/api/sftp/rename', { session: tab.session, path: entry.path, new_path: newPath })
+    await postJSON('/api/sftp/rename', { session: sessionID, path: entry.path, new_path: newPath })
   }
   log(t('sftp.logRenamed', { path: entry.path, newPath }))
   await loadTab(paneName, tab)
@@ -4755,7 +4880,7 @@ async function downloadSelected(paneName: PaneName) {
   const tab = activeTab(paneName)
   const sessionId = tab?.session
   if (!tab || !sessionId) return
-  const files = tab.selected.filter(entry => !entry.is_dir)
+  const files = selectedEntries(paneName).filter(entry => !entry.is_dir)
   if (!files.length) return
   if (isTauriRuntime()) {
     const sources = files.map(entry => ({ path: entry.path, name: entry.name, size: entry.size }))
@@ -4775,15 +4900,28 @@ async function downloadSelected(paneName: PaneName) {
   window.open(url, '_blank', 'noopener')
 }
 
+const uploadPickerTargets = new WeakMap<HTMLInputElement, UploadTarget>()
+
 function pickUpload(paneName: PaneName, kind: UploadKind) {
-  uploadInputs[paneName][kind]?.click()
+  const input = uploadInputs[paneName][kind]
+  const target = captureUploadTarget(paneName)
+  if (!input || !target) return
+  uploadPickerTargets.set(input, target)
+  input.click()
 }
 
 async function handleUploadInput(paneName: PaneName, event: Event) {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files || [])
+  const target = uploadPickerTargets.get(input)
+  uploadPickerTargets.delete(input)
   input.value = ''
-  await uploadEntries(paneName, filesToUploadEntries(files))
+  if (!target || !files.length) return
+  try {
+    await uploadEntries(paneName, filesToUploadEntries(files), target)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : t('sftp.uploadFailed'))
+  }
 }
 
 function hasExternalFiles(event: DragEvent) {
@@ -5064,7 +5202,7 @@ async function handleFolderDrop(paneName: PaneName, entry: FileEntry, event: Dra
   folderDropTarget.value = null
 
   if (external) {
-    await uploadEntries(paneName, await collectDropUploadEntries(event), entry.path)
+    await uploadDrop(paneName, event, entry.path)
     return
   }
   if (!payload) return
@@ -5133,19 +5271,20 @@ function isValidFolderTransferTarget(target: FileEntry, payload: DragPayload | n
   if (!target.is_dir || !payload || payload.paths.length === 0) return false
   const source = tabByID(payload.pane, payload.tabID)
   if (!source) return false
-  const targetPath = normalizeComparablePath(target.path)
+  const targetPath = normalizeComparablePath(target.path, source.kind)
   return source.entries
     .filter(entry => payload.paths.includes(entry.path))
     .every(entry => {
-      const sourcePath = normalizeComparablePath(entry.path)
+      const sourcePath = normalizeComparablePath(entry.path, source.kind)
       if (sourcePath === targetPath) return false
       if (entry.is_dir && isPathInside(targetPath, sourcePath)) return false
       return true
     })
 }
 
-function normalizeComparablePath(path: string) {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '')
+function normalizeComparablePath(path: string, kind: TabKind) {
+  const normalized = usesWindowsPaths(path, kind) ? path.replace(/\\/g, '/').toLowerCase() : path
+  return normalized.replace(/\/+$/, '')
 }
 
 function isPathInside(path: string, parent: string) {
@@ -5249,7 +5388,7 @@ async function handleDrop(paneName: PaneName, event: DragEvent) {
     }
     return
   }
-  await uploadEntries(paneName, await collectDropUploadEntries(event))
+  await uploadDrop(paneName, event)
 }
 
 async function dropInternalFiles(targetPane: PaneName, payloadText: string, targetPathOverride?: string) {
@@ -5272,18 +5411,19 @@ async function moveEntriesToFolderPath(paneName: PaneName, payload: DragPayload,
   const tab = activeTab(paneName)
   if (!tab || tab.id !== payload.tabID) return
   if (tab.kind === 'remote' && !tab.session) return
-  const targetKey = normalizeComparablePath(targetPath)
+  const targetKey = normalizeComparablePath(targetPath, tab.kind)
   const entriesByPath = new Map(tab.entries.map(entry => [entry.path, entry]))
   const entries = payload.paths
     .map(path => entriesByPath.get(path))
     .filter((entry): entry is FileEntry => Boolean(entry))
     .filter(entry => {
-      const sourceKey = normalizeComparablePath(entry.path)
+      const sourceKey = normalizeComparablePath(entry.path, tab.kind)
       if (sourceKey === targetKey) return false
       return !(entry.is_dir && isPathInside(targetKey, sourceKey))
     })
   if (entries.length === 0) return
 
+  const sessionID = tab.session
   let existingItems: Map<string, FileEntry>
   try {
     const listing = await listTabDirectory(tab, targetPath)
@@ -5293,22 +5433,22 @@ async function moveEntriesToFolderPath(paneName: PaneName, payload: DragPayload,
     return
   }
 
-  const planned: { entry: FileEntry; targetName: string; replaceExisting: FileEntry | null }[] = []
+  const planned: { entry: FileEntry; targetName: string }[] = []
   let applyAllAction: UploadConflictAction | null = null
   for (const entry of entries) {
     const existing = existingItems.get(entry.name) ?? null
-    let action: UploadConflictAction = 'overwrite'
+    let targetName = entry.name
     if (existing) {
+      // The destination must never be deleted before the rename succeeds.
+      // Only non-replacing moves are offered until atomic replace is supported.
       const resolution: UploadConflictResolution = applyAllAction
         ? { action: applyAllAction, applyAll: true }
-        : await promptConflict(entry.name)
+        : await promptConflict(entry.name, false)
       if (resolution.applyAll) applyAllAction = resolution.action
-      action = resolution.action
+      if (resolution.action === 'cancel') return
+      if (resolution.action !== 'suffix') continue
+      targetName = uniqueSuffixedName(entry.name, existingItems)
     }
-    if (action === 'cancel') return
-    if (action === 'skip') continue
-    const targetName = action === 'suffix' ? uniqueSuffixedName(entry.name, existingItems) : entry.name
-    const replaceExisting = action === 'overwrite' ? existing : null
     existingItems.set(targetName, {
       name: targetName,
       path: joinPath(targetPath, targetName, tab.kind),
@@ -5317,28 +5457,18 @@ async function moveEntriesToFolderPath(paneName: PaneName, payload: DragPayload,
       mode: entry.mode,
       mod_time: entry.mod_time
     })
-    planned.push({ entry, targetName, replaceExisting })
+    planned.push({ entry, targetName })
   }
 
   let moved = 0
-  for (const { entry, targetName, replaceExisting } of planned) {
+  for (const { entry, targetName } of planned) {
     const newPath = joinPath(targetPath, targetName, tab.kind)
+    if (viewDisposed || locateTab(tab.id)?.tab !== tab || tab.session !== sessionID) break
     try {
-      if (replaceExisting) {
-        if (tab.kind === 'local') {
-          await postJSON('/api/local/delete', { path: replaceExisting.path })
-        } else {
-          await postJSON('/api/sftp/delete', {
-            session: tab.session,
-            path: replaceExisting.path,
-            is_dir: replaceExisting.is_dir
-          })
-        }
-      }
       if (tab.kind === 'local') {
         await postJSON('/api/local/rename', { path: entry.path, new_path: newPath })
       } else {
-        await postJSON('/api/sftp/rename', { session: tab.session, path: entry.path, new_path: newPath })
+        await postJSON('/api/sftp/rename', { session: sessionID, path: entry.path, new_path: newPath })
       }
       moved += 1
       log(t('sftp.logMoved', { path: entry.path, newPath }))
@@ -5349,37 +5479,48 @@ async function moveEntriesToFolderPath(paneName: PaneName, payload: DragPayload,
   if (moved > 0) await loadTab(paneName, tab)
 }
 
-// Small files are bound by per-file round trips, not by bandwidth, and the
-// SFTP pool holds three connections, so a few uploads run side by side.
-async function runWithUploadConcurrency<T>(tasks: T[], limit: number, run: (task: T) => Promise<void>): Promise<unknown> {
-  let nextIndex = 0
-  let firstError: unknown = null
-  const worker = async () => {
-    while (firstError === null) {
-      const index = nextIndex
-      nextIndex += 1
-      if (index >= tasks.length) return
-      try {
-        await run(tasks[index])
-      } catch (error) {
-        firstError = error
-        return
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker))
-  return firstError
+interface UploadTarget {
+  tab: FileTab
+  sessionID: string
+  targetBasePath: string
 }
 
-async function uploadEntries(paneName: PaneName, entries: UploadEntry[], targetPathOverride?: string) {
+function captureUploadTarget(paneName: PaneName, pathOverride?: string): UploadTarget | null {
   const tab = activeTab(paneName)
-  if (!tab || tab.kind !== 'remote' || !tab.session) {
+  if (viewDisposed || !tab || tab.kind !== 'remote' || !tab.session) {
     ElMessage.warning(t('sftp.openRemoteFirst'))
+    return null
+  }
+  return { tab, sessionID: tab.session, targetBasePath: pathOverride || tab.loadedPath || tab.path }
+}
+
+function uploadTargetIsLive(target: UploadTarget) {
+  return !viewDisposed && locateTab(target.tab.id)?.tab.session === target.sessionID
+}
+
+async function uploadDrop(paneName: PaneName, event: DragEvent, pathOverride?: string) {
+  const target = captureUploadTarget(paneName, pathOverride)
+  if (!target) return
+  try {
+    await uploadEntries(paneName, await collectDropUploadEntries(event), target)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : t('sftp.uploadFailed'))
+  }
+}
+
+async function uploadEntries(paneName: PaneName, entries: UploadEntry[], captured?: UploadTarget) {
+  const target = captured ?? captureUploadTarget(paneName)
+  if (!target) return
+  if (!uploadTargetIsLive(target)) {
+    ElMessage.warning(t('sftp.uploadTargetClosed'))
     return
   }
-  const targetBasePath = targetPathOverride || tab.path
-  const sessionID = tab.session
+  const { tab, sessionID, targetBasePath } = target
   const normalized = normalizeUploadEntries(entries)
+  if (normalized.collisions.length > 0) {
+    ElMessage.error(t('sftp.uploadPathCollision', { name: normalized.collisions[0] }))
+    return
+  }
   if (normalized.invalidCount > 0) ElMessage.error(t('sftp.skippedUnsafe', { count: normalized.invalidCount }))
   if (normalized.renamedCount > 0) ElMessage.info(t('sftp.normalizedUploads', { count: normalized.renamedCount }))
   const tasks = normalized.entries.map(entry => ({
@@ -5391,6 +5532,10 @@ async function uploadEntries(paneName: PaneName, entries: UploadEntry[], targetP
   }) satisfies RelativeTransfer<UploadEntry>)
   const prepared = await prepareRelativeTransfers(tasks, tab, targetBasePath)
   if (prepared.cancelled || prepared.tasks.length === 0) return
+  if (!uploadTargetIsLive(target)) {
+    ElMessage.warning(t('sftp.uploadTargetClosed'))
+    return
+  }
   const folderGroups = new Map<string, TransferItem>()
   const folderTotals = new Map<string, number>()
   for (const task of prepared.tasks) {
@@ -5442,10 +5587,20 @@ async function uploadEntries(paneName: PaneName, entries: UploadEntry[], targetP
   const started = new Set<string>()
   const firstError = await runWithUploadConcurrency(uploads, UPLOAD_CONCURRENCY, async ({ task, item }) => {
     started.add(item.id)
+    if (!(await waitForQueuedTransfer(item))) {
+      if (item.status === 'running') finishTransferItem(item, 'error', t('sftp.transferCancelled'))
+      return
+    }
+    if (!uploadTargetIsLive(target)) {
+      const reason = t('sftp.uploadTargetClosed')
+      finishTransferItem(item, 'error', reason)
+      throw new Error(reason)
+    }
     const form = new FormData()
     form.append('session', sessionID)
     form.append('path', targetBasePath)
     form.append('relative_path', task.relativePath)
+    if (task.overwrite === true) authorizeUploadOverwrite(form, joinPath(targetBasePath, task.relativePath, 'remote'))
     form.append('file', task.payload.file)
     form.append('transfer_id', item.id)
     log(t('sftp.logUpload', { path: task.displayPath, target: targetBasePath }))
@@ -5453,6 +5608,12 @@ async function uploadEntries(paneName: PaneName, entries: UploadEntry[], targetP
       await runWithTransferProgress(item, item.id, () => uploadForm(form))
       finishTransferItem(item, 'done')
     } catch (error) {
+      if (currentTransferItem(item).cancelled || isTransferCancellation(error)) {
+        const message = t('sftp.transferCancelled')
+        finishTransferItem(item, 'error', message)
+        log(t('sftp.logTransferCancelled', { path: task.displayPath }))
+        throw new TransferCancelledError(message)
+      }
       finishTransferItem(item, 'error', (error as Error).message)
       throw error
     }
@@ -5467,19 +5628,10 @@ async function uploadEntries(paneName: PaneName, entries: UploadEntry[], targetP
 }
 
 async function runWithTransferProgress(item: TransferItem, transferID: string, action: () => Promise<void>) {
+  runningTransferIDs.add(transferID)
   const waiter = waitForTransferProgress(
     handler => appEvents.watchTransfer(transferID, handler),
-    progress => {
-      const target = currentTransferItem(item)
-      target.paused = progress.paused
-      // A cancel applied locally must survive progress responses that were
-      // already in flight; otherwise the next queued file would start again.
-      target.cancelled = target.cancelled || progress.cancelled
-      target.retrying = Boolean(progress.retrying) && !progress.done
-      target.attempt = progress.attempt || 0
-      target.maxAttempts = progress.max_attempts || 0
-      updateTransferItem(target, progress.loaded, progress.total || target.total)
-    },
+    progress => applyTransferSnapshot(item, progress),
     () => t('sftp.transferCancelled')
   )
   try {
@@ -5489,12 +5641,9 @@ async function runWithTransferProgress(item: TransferItem, transferID: string, a
       // has actually finished; fetch the final snapshot instead of hanging on Channel push.
       const finalSnapshot = await getTauriTransferProgress(transferID).catch(() => null)
       if (finalSnapshot) {
-        const target = currentTransferItem(item)
-        target.paused = finalSnapshot.paused
-        target.cancelled = target.cancelled || finalSnapshot.cancelled
-        updateTransferItem(target, finalSnapshot.loaded, finalSnapshot.total || target.total)
+        applyTransferSnapshot(item, finalSnapshot)
         if (finalSnapshot.cancelled) {
-          throw new Error(finalSnapshot.error || t('sftp.transferCancelled'))
+          throw new TransferCancelledError(finalSnapshot.error || t('sftp.transferCancelled'))
         }
         if (finalSnapshot.error) {
           throw new Error(finalSnapshot.error)
@@ -5504,9 +5653,10 @@ async function runWithTransferProgress(item: TransferItem, transferID: string, a
       await waiter.done
     }
     const target = currentTransferItem(item)
-    if (target.cancelled) throw new Error(target.error || t('sftp.transferCancelled'))
+    if (target.cancelled) throw new TransferCancelledError(target.error || t('sftp.transferCancelled'))
     if (target.status === 'running') updateTransferItem(target, target.total, target.total)
   } finally {
+    runningTransferIDs.delete(transferID)
     waiter.stop()
   }
 }
@@ -5733,6 +5883,7 @@ onMounted(async () => {
   }, 1500)
   profiles.value = await api<Profile[]>('/api/profiles')
   const homeData = await api<{ path: string }>('/api/local/home')
+  if (viewDisposed) return
   home.value = homeData.path || '.'
   const storedWorkspace = readStoredSftpWorkspace()
   const backgroundRemoteReconnects: Array<{ tabID: string; profile: Profile; active: boolean }> = []
@@ -5810,10 +5961,9 @@ onBeforeUnmount(() => {
     window.clearTimeout(workspaceSaveTimer)
     workspaceSaveTimer = null
   }
-  viewDisposed = true
+  void closeSftpFrame()
   unsubscribeNativeDragJobs?.()
   window.removeEventListener('keydown', handleNativeDragEscape)
-  if (conflictDialog.value.resolve) chooseConflict('cancel')
   stopColumnResize()
   stopScrollbarThumbDrag()
   stopTransferScrollbarThumbDrag()
@@ -5836,13 +5986,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', handlePressMove)
   cancelLongPress()
   clearAllPaneGestures()
-  paneNames.forEach(paneName => {
-    panes[paneName].tabs.forEach(tab => {
-      if (tab.kind === 'remote' && tab.session) {
-        disconnectAfterDownloads(tab.session)
-      }
-    })
-  })
 })
 </script>
 

@@ -6,15 +6,14 @@ use regex::Regex;
 pub fn assemble_remote_command(profile: &Profile, proxy_env: &[EnvPair]) -> String {
     let mut out = String::new();
     out.push_str("set -e\n");
-    write_proxy_exports(&mut out, proxy_env);
-    if !profile.pre_start_commands.trim().is_empty() {
-        out.push_str(profile.pre_start_commands.trim_end_matches(['\r', '\n']));
-        out.push('\n');
-    }
-    // The detached process must not inherit the SSH session or its stdio. Health checks, rather
-    // than the SSH exec channel, track the service after bootstrap.
+    // Keep bootstrap in portable sh, but choose the same shell for both the
+    // detached process and the foreground check. The workload must run in one
+    // shell so unexported variables, functions and shell options are retained.
+    out.push_str(SELECT_WORKLOAD_SHELL);
     out.push_str("__chemssh_launcher_log=$(umask 077; mktemp \"${TMPDIR:-/tmp}/chemssh-launcher.XXXXXX\")\n");
-    out.push_str(&detached_command(&effective_start_command(profile)));
+    out.push_str(&detached_command(&remote_workload(
+        profile, proxy_env, &effective_start_command(profile),
+    )));
     out.push_str("__chemssh_launcher_pid=$!\n");
     out.push_str("printf 'ChemSSH detached pid=%s log=%s\\n' \"$__chemssh_launcher_pid\" \"$__chemssh_launcher_log\"\n");
     out.push_str("exit 0\n");
@@ -26,14 +25,14 @@ pub fn assemble_kill_pid_command(pid: u32) -> String {
     [
         "set +e".to_string(),
         format!("__chemssh_launcher_pid={pid_val}"),
-        "kill -TERM \"$__chemssh_launcher_pid\" 2>/dev/null || true".to_string(),
+        "test \"$__chemssh_launcher_pid\" -gt 1 || exit 1".to_string(),
+        "kill -TERM \"$__chemssh_launcher_pid\" 2>/dev/null || exit 1".to_string(),
         "i=0".to_string(),
         "while kill -0 \"$__chemssh_launcher_pid\" 2>/dev/null && [ \"$i\" -lt 5 ]; do".to_string(),
         "  i=$((i + 1))".to_string(),
         "  sleep 1".to_string(),
         "done".to_string(),
-        "kill -KILL \"$__chemssh_launcher_pid\" 2>/dev/null || true".to_string(),
-        "exit 0".to_string(),
+        "! kill -0 \"$__chemssh_launcher_pid\" 2>/dev/null".to_string(),
         String::new(),
     ]
     .join("\n")
@@ -47,38 +46,52 @@ mod tests {
     fn detached_command_quotes_start_script_and_redirects_all_stdio() {
         let command =
             detached_command("source .venv/bin/activate\nchemssh --config 'custom config.yaml'");
-        assert!(command.starts_with("nohup setsid sh -c "));
+        assert!(command.starts_with("nohup setsid \"$__chemssh_launcher_shell\" -c "));
         assert!(command.contains("</dev/null >\"$__chemssh_launcher_log\" 2>&1 &"));
         assert!(command.contains("'\"'\"'"));
         assert!(command.ends_with('\n'));
     }
 
     #[test]
-    fn remote_start_keeps_pre_start_in_bootstrap_and_does_not_install_session_traps() {
+    fn remote_start_and_check_share_workload_shell_and_setup() {
         let mut profile = Profile::remote_defaults();
         profile.pre_start_commands = "cd /opt/chemssh\nsource .venv/bin/activate".into();
         profile.start_command = "chemssh --config config.yaml".into();
 
         let command = assemble_remote_command(&profile, &[]);
-        let detached = command.find("nohup setsid sh -c ").unwrap();
+        let detached = command.find("nohup setsid \"$__chemssh_launcher_shell\" -c ").unwrap();
         let private_log = command
             .find("$(umask 077; mktemp \"${TMPDIR:-/tmp}/chemssh-launcher.XXXXXX\")")
             .unwrap();
         assert!(private_log < detached);
+        assert!(command.find("source .venv/bin/activate").unwrap() > detached);
+        assert!(command.find("set -e\n").unwrap() < private_log);
+        let check = assemble_check_port_command(&profile, &[]);
+        for value in [&command, &check] {
+            assert!(value.contains(SELECT_WORKLOAD_SHELL));
+            assert!(value.contains("set -e\ncd /opt/chemssh\nsource .venv/bin/activate\nchemssh"));
+        }
         assert!(!command.contains("trap "));
         assert!(command.contains("</dev/null >\"$__chemssh_launcher_log\" 2>&1 &"));
     }
 }
 
 pub fn assemble_check_port_command(profile: &Profile, proxy_env: &[EnvPair]) -> String {
-    let mut out = String::new();
-    out.push_str("set -e\n");
+    let mut script = remote_workload(profile, proxy_env, &effective_check_port_command(profile));
+    script = format!("export CHEMSSH_LAUNCHER_TARGET={}\n{script}", shell_quote(&profile.remote_address()));
+    format!("{SELECT_WORKLOAD_SHELL}exec \"$__chemssh_launcher_shell\" -c {}\n", shell_quote(&script))
+}
+
+const SELECT_WORKLOAD_SHELL: &str = "if command -v bash >/dev/null 2>&1; then __chemssh_launcher_shell=bash; else __chemssh_launcher_shell=sh; fi\n";
+
+fn remote_workload(profile: &Profile, proxy_env: &[EnvPair], command: &str) -> String {
+    let mut out = String::from("set -e\n");
     write_proxy_exports(&mut out, proxy_env);
     if !profile.pre_start_commands.trim().is_empty() {
         out.push_str(profile.pre_start_commands.trim_end_matches(['\r', '\n']));
         out.push('\n');
     }
-    out.push_str(&effective_check_port_command(profile));
+    out.push_str(command.trim_end_matches(['\r', '\n']));
     out.push('\n');
     out
 }
@@ -214,7 +227,7 @@ fn write_proxy_exports(out: &mut String, proxy_env: &[EnvPair]) {
 fn detached_command(command: &str) -> String {
     let command = command.trim_end_matches(['\r', '\n']);
     format!(
-        "nohup setsid sh -c {} </dev/null >\"$__chemssh_launcher_log\" 2>&1 &\n",
+        "nohup setsid \"$__chemssh_launcher_shell\" -c {} </dev/null >\"$__chemssh_launcher_log\" 2>&1 &\n",
         shell_quote(command)
     )
 }

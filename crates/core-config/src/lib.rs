@@ -17,7 +17,7 @@ pub use profile::{
 };
 pub use settings::{
     load_ui_settings, load_ui_settings_file, normalize_ui_language, normalize_ui_theme,
-    save_ui_settings, save_ui_settings_file, UISettings, WindowBounds, DEFAULT_TERMINAL_FONT_SIZE,
+    save_ui_settings, save_ui_settings_file, update_ui_settings_file, UISettings, UISettingsPatch, WindowBounds, DEFAULT_TERMINAL_FONT_SIZE,
     DEFAULT_TERMINAL_SCROLLBACK, LANGUAGE_CHINESE, LANGUAGE_ENGLISH, LANGUAGE_SYSTEM,
     MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_SCROLLBACK, MIN_TERMINAL_FONT_SIZE,
     MIN_TERMINAL_SCROLLBACK, THEME_DARK, THEME_LIGHT, THEME_SYSTEM,

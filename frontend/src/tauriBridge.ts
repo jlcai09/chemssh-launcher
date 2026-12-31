@@ -6,6 +6,8 @@ import { listen } from '@tauri-apps/api/event'
 import type { TransferProgressSnapshot } from './transferProgress'
 import type { NativeDragAction, NativeDragJob } from './nativeDrag'
 import type { TerminalSink } from './appEvents'
+import type { HostKeyPolicy } from './hostKey'
+import { baseName, joinPath, parentPath } from './filePaths.ts'
 
 export interface TauriTerminalEvent {
   kind: 'output' | 'exit'
@@ -91,37 +93,25 @@ function parseUrl(rawPath: string): { pathname: string; params: URLSearchParams 
   return { pathname: url.pathname, params: url.searchParams }
 }
 
-function resolveHostKeyPolicy(body: Record<string, any>): string | null {
-  if (body.host_key_policy) return String(body.host_key_policy)
-  if (body.replace_host_key) return 'replace_changed'
-  if (body.accept_host_key) return 'accept_new'
-  return null
-}
-
-function fileBaseName(p: string): string {
-  const parts = String(p || '').replace(/\\/g, '/').split('/').filter(Boolean)
-  return parts.at(-1) || String(p || '')
-}
-
-function parentDir(p: string, kind: 'local' | 'remote'): string {
-  const normalized = String(p || '.').replace(/\\/g, '/')
-  const parts = normalized.split('/').filter(Boolean)
-  parts.pop()
-  if (kind === 'local' && /^[A-Za-z]:/.test(normalized)) {
-    return parts.length <= 1 ? `${parts[0]}/` : parts.join('\\')
-  }
-  if (normalized.startsWith('/')) return parts.length ? `/${parts.join('/')}` : '/'
-  return parts.length ? parts.join('/') : '.'
+function resolveHostKeyPolicy(body: Record<string, any>): HostKeyPolicy | null {
+  const policy: unknown = body.host_key_policy
+  // String flags cannot prove which key the user saw. Only the explicitly
+  // selected trust action plus the fingerprint can authorize a retry.
+  if (policy === 'strict') return policy
+  if (!policy || typeof policy !== 'object') return null
+  const entries = Object.entries(policy)
+  if (entries.length !== 1) return null
+  const [action, identity] = entries[0]
+  if ((action !== 'accept_new' && action !== 'replace_changed') || !identity || typeof identity !== 'object') return null
+  const { address, key_type, fingerprint } = identity
+  if (![address, key_type, fingerprint].every(value => typeof value === 'string' && value.length > 0)) return null
+  return action === 'accept_new'
+    ? { accept_new: { address, key_type, fingerprint } }
+    : { replace_changed: { address, key_type, fingerprint } }
 }
 
 function joinTargetPath(dir: string, rel: string, kind: 'local' | 'remote'): string {
-  const cleanRel = String(rel || '').replace(/^[\\/]+/, '')
-  if (!cleanRel) return dir || '.'
-  if (!dir || dir === '.') return cleanRel
-  const sep = kind === 'local' && (dir.includes('\\') || /^[A-Za-z]:/.test(dir)) ? '\\' : '/'
-  const normalizedRel = sep === '\\' ? cleanRel.replace(/\//g, '\\') : cleanRel.replace(/\\/g, '/')
-  if (dir.endsWith('/') || dir.endsWith('\\')) return `${dir}${normalizedRel}`
-  return `${dir}${sep}${normalizedRel}`
+  return joinPath(dir, rel, kind) || '.'
 }
 
 function computeArchiveFormats(tools: Record<string, any> | null | undefined): string[] {
@@ -787,6 +777,9 @@ export function resolveTauriCommand(
   if (pathname === '/api/ui-settings' && verb === 'GET') {
     return { command: 'get_ui_settings' }
   }
+  if (pathname === '/api/ui-settings' && verb === 'PATCH') {
+    return { command: 'patch_ui_settings', args: { patch: body } }
+  }
   if (pathname === '/api/ui-settings' && (verb === 'PUT' || verb === 'POST')) {
     return { command: 'save_ui_settings', args: { settings: body } }
   }
@@ -915,12 +908,12 @@ export function resolveTauriCommand(
       body.dst ??
       joinTargetPath(
         body.target_path ?? '.',
-        body.relative_path || fileBaseName(src),
+        body.relative_path || baseName(src, 'local'),
         'local',
       )
     return {
       command: 'local_copy_cmd',
-      args: { src, dst, transferId: body.transfer_id ?? null },
+      args: { src, dst, transferId: body.transfer_id ?? null, overwrite: body.overwrite === true },
     }
   }
   if (pathname === '/api/local/open' && verb === 'POST') {
@@ -936,7 +929,7 @@ export function resolveTauriCommand(
     const cwd = body.cwd ?? body.target_directory ?? '.'
     const format = body.format ?? 'tar.gz'
     const entries: string[] =
-      body.entries ?? (Array.isArray(body.paths) ? body.paths.map(fileBaseName) : [])
+      body.entries ?? (Array.isArray(body.paths) ? body.paths.map((path: string) => baseName(path, 'local')) : [])
     const archiveName = body.archive_name ?? body.name ?? null
     return {
       command: 'local_compress',
@@ -945,7 +938,7 @@ export function resolveTauriCommand(
   }
   if (pathname === '/api/local/extract' && verb === 'POST') {
     const archiveName = body.archive_name ?? body.path ?? ''
-    const cwd = body.cwd ?? body.target_directory ?? parentDir(archiveName, 'local')
+    const cwd = body.cwd ?? body.target_directory ?? parentPath(archiveName, 'local')
     const destDir = body.dest_dir ?? body.target_directory ?? cwd
     return {
       command: 'local_extract',
@@ -959,6 +952,7 @@ export function resolveTauriCommand(
       command: 'sftp_connect',
       args: {
         profileId: body.profile_id ?? body.id ?? '',
+        terminalSessionId: body.terminal_session_id ?? null,
         hostKeyPolicy: resolveHostKeyPolicy(body),
       },
     }
@@ -1049,7 +1043,7 @@ export function resolveTauriCommand(
       body.remote_path ??
       joinTargetPath(
         body.path ?? '.',
-        body.relative_path || fileBaseName(localPath),
+        body.relative_path || baseName(localPath, 'local'),
         'remote',
       )
     return {
@@ -1060,6 +1054,7 @@ export function resolveTauriCommand(
         remotePath,
         transferId: body.transfer_id ?? '',
         resume: Boolean(body.resume),
+        overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : null,
       },
     }
   }
@@ -1075,6 +1070,7 @@ export function resolveTauriCommand(
         remotePath,
         localPath,
         transferId: body.transfer_id ?? '',
+        overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : null,
       },
     }
   }
@@ -1084,7 +1080,7 @@ export function resolveTauriCommand(
       body.dst_path ??
       joinTargetPath(
         body.target_path ?? '.',
-        body.relative_path || fileBaseName(srcPath),
+        body.relative_path || baseName(srcPath, 'remote'),
         'remote',
       )
     return {
@@ -1095,6 +1091,7 @@ export function resolveTauriCommand(
         dstProfileId: body.dst_profile_id ?? body.target_session ?? '',
         dstPath,
         transferId: body.transfer_id ?? '',
+        overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : null,
       },
     }
   }
@@ -1108,7 +1105,7 @@ export function resolveTauriCommand(
     const cwd = body.cwd ?? body.target_directory ?? '.'
     const format = body.format ?? 'tar.gz'
     const entries: string[] =
-      body.entries ?? (Array.isArray(body.paths) ? body.paths.map(fileBaseName) : [])
+      body.entries ?? (Array.isArray(body.paths) ? body.paths.map((path: string) => baseName(path, 'remote')) : [])
     const archiveName = body.archive_name ?? body.name ?? null
     return {
       command: 'sftp_compress',
@@ -1169,7 +1166,7 @@ export function resolveTauriCommand(
   }
   if (pathname === '/api/sftp/extract' && verb === 'POST') {
     const archiveName = body.archive_name ?? body.path ?? ''
-    const cwd = body.cwd ?? body.target_directory ?? parentDir(archiveName, 'remote')
+    const cwd = body.cwd ?? body.target_directory ?? parentPath(archiveName, 'remote')
     const destDir = body.dest_dir ?? body.target_directory ?? cwd
     return {
       command: 'sftp_extract',
@@ -1614,6 +1611,7 @@ export async function uploadFormViaTauri(
     remotePath,
     transferId: transferId || null,
     totalSize: file.size,
+    overwrite: form.get('overwrite') === 'true' && form.get('overwrite_path') === remotePath,
   })
 
   const chunkSize = 512 * 1024
@@ -1646,7 +1644,7 @@ export interface TauriDownloadTarget {
 }
 
 export async function pickTauriDownloadTargets(sources: readonly TauriDownloadSource[]): Promise<TauriDownloadTarget[] | null> {
-  const suggestedNames = sources.map(source => source.name || fileBaseName(source.path) || 'download')
+  const suggestedNames = sources.map(source => source.name || baseName(source.path, 'remote') || 'download')
   if (!suggestedNames.length) return null
   if (suggestedNames.length > 1) {
     return invoke<TauriDownloadTarget[] | null>('pick_sftp_download_dir', { suggestedNames })

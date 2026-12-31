@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use core_config::{new_id, FileStore, Profile, ProfileStore};
-use core_secret::SecretStore;
-use core_ssh::{shell_quote, HostKeyPolicy, KnownHostsVerifier, SshConnection};
+use core_ssh::{shell_quote, HostKeyPolicy, KnownHostsVerifier, SshConnection, SshCredentials};
 use core_transfer::{
     build_compress_step, build_extract_step, copy_remote_file_once, delete_remote_path,
     detect_remote_tools, download_file_attempt, is_sftp_transport_error, list_remote_dir,
@@ -24,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify};
 
 use crate::commands::backend::{open_path_in_system, open_text_file_in_system};
-use crate::commands::sessions::{format_ssh_error, load_ssh_credentials_from};
+use crate::commands::sessions::{format_ssh_error, load_ssh_credentials};
 use crate::commands::sftp_sync::OpenSyncEvent;
 use crate::state::{AppState, LauncherLogStore};
 
@@ -86,7 +85,7 @@ pub(crate) struct SftpTransport {
     pub connection: Arc<SshConnection>,
     pub sftp: Arc<SftpSession>,
     pub(crate) sync_hash: Arc<Mutex<super::sftp_sync::RemoteHashCapabilities>>,
-    pub profile_id: String,
+    profile_id: String,
     pub ssh_host: String,
     pub ssh_port: u16,
     pub ssh_user: String,
@@ -155,11 +154,53 @@ impl SessionTransport for SftpTransport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SftpEndpoint {
+    host: String,
+    port: u16,
+    user: String,
+}
+
+impl SftpEndpoint {
+    pub(crate) fn from_profile(profile: &Profile) -> Self {
+        Self {
+            host: profile.ssh_host.trim().to_ascii_lowercase(),
+            port: profile.ssh_port,
+            user: profile.ssh_user.trim().to_string(),
+        }
+    }
+}
+
 struct ProfileSftpDialer {
     profiles: Arc<FileStore>,
-    secrets: Arc<dyn SecretStore>,
     known_hosts_path: PathBuf,
-    profile_id: String,
+    profile: Profile,
+    credentials: SshCredentials,
+}
+
+impl ProfileSftpDialer {
+    fn validate_reconnect_profile(&self, profile: &Profile) -> Result<(), String> {
+        if profile.id != self.profile.id
+            || profile.is_local()
+            || SftpEndpoint::from_profile(profile) != SftpEndpoint::from_profile(&self.profile)
+            || profile.auth_method != self.profile.auth_method
+            || profile.private_key_path != self.profile.private_key_path
+            || profile.has_password != self.profile.has_password
+            || profile.has_private_key_passphrase != self.profile.has_private_key_passphrase
+        {
+            return Err("SFTP profile endpoint or authentication changed; close the tab and open a new connection".into());
+        }
+        Ok(())
+    }
+
+    fn reconnect_snapshot(&self) -> Result<(&Profile, &SshCredentials), String> {
+        let current = self.profiles.get(&self.profile.id).map_err(|err| err.to_string())?;
+        self.validate_reconnect_profile(&current)?;
+        // Endpoint and credentials were obtained together under the profile
+        // admission gate. Never read a newer password by profile ID while
+        // reconnecting an old tab, even if a concurrent edit has not landed yet.
+        Ok((&self.profile, &self.credentials))
+    }
 }
 
 impl SessionDialer<SftpTransport> for ProfileSftpDialer {
@@ -168,17 +209,8 @@ impl SessionDialer<SftpTransport> for ProfileSftpDialer {
         policy: Option<HostKeyPolicy>,
     ) -> Pin<Box<dyn Future<Output = Result<(SftpTransport, String), String>> + Send + 'a>> {
         Box::pin(async move {
-            let profile = self
-                .profiles
-                .get(&self.profile_id)
-                .map_err(|e| e.to_string())?;
-            dial_sftp_transport(
-                self.secrets.as_ref(),
-                &self.known_hosts_path,
-                &profile,
-                policy,
-            )
-            .await
+            let (profile, credentials) = self.reconnect_snapshot()?;
+            dial_sftp_transport(&self.known_hosts_path, profile, credentials, policy).await
         })
     }
 }
@@ -607,19 +639,25 @@ impl SftpManager {
         state: &AppState,
         profile: &Profile,
     ) -> Result<String, String> {
+        let (_gate, current) = lock_sftp_profile(state, &profile.id).await?;
+        if current.id != profile.id || SftpEndpoint::from_profile(&current) != SftpEndpoint::from_profile(profile) {
+            return Err("SFTP profile endpoint changed; open a new connection".into());
+        }
+        let profile = &current;
+        let credentials = load_ssh_credentials(state, profile)?;
         let (transport, _) = dial_sftp_transport(
-            state.secrets.as_ref(),
             &state.known_hosts_path,
             profile,
+            &credentials,
             Some(HostKeyPolicy::Strict),
         )
         .await?;
         let session_id = new_id();
         let dialer: Arc<dyn SessionDialer<SftpTransport>> = Arc::new(ProfileSftpDialer {
             profiles: Arc::clone(&state.profiles),
-            secrets: Arc::clone(&state.secrets),
             known_hosts_path: state.known_hosts_path.clone(),
-            profile_id: profile.id.clone(),
+            profile: profile.clone(),
+            credentials,
         });
         let managed = Arc::new(ReconnectableSession::new(
             session_id.clone(),
@@ -675,6 +713,15 @@ impl SftpManager {
         }
     }
 
+    pub(crate) async fn disconnect_profile(&self, profile_id: &str) {
+        let sessions: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+        for session in sessions {
+            if session.snapshot().await.is_ok_and(|(transport, _)| transport.profile_id == profile_id) {
+                self.disconnect_session(&session.id).await;
+            }
+        }
+    }
+
     pub async fn disconnect_all(&self) {
         let (sessions, handles) = {
             let mut sessions = self.sessions.lock().await;
@@ -708,19 +755,21 @@ impl SftpManager {
 }
 
 fn is_explicit_disconnect_error(msg: &str) -> bool {
-    msg.contains("sftp session not connected") || msg.contains("sftp session disconnected")
+    msg.contains("sftp session not connected")
+        || msg.contains("sftp session disconnected")
+        || msg.contains("SFTP profile endpoint changed")
+        || msg.contains("SFTP profile endpoint or authentication changed")
 }
 
 async fn dial_sftp_transport(
-    secrets: &dyn SecretStore,
     known_hosts_path: &Path,
     profile: &Profile,
+    credentials: &SshCredentials,
     host_key_policy: Option<HostKeyPolicy>,
 ) -> Result<(SftpTransport, String), String> {
     if profile.is_local() {
         return Err("local profiles do not support SFTP".into());
     }
-    let creds = load_ssh_credentials_from(secrets, profile)?;
     let verifier = KnownHostsVerifier::new(
         known_hosts_path,
         &profile.ssh_host,
@@ -728,7 +777,7 @@ async fn dial_sftp_transport(
         host_key_policy.unwrap_or(HostKeyPolicy::Strict),
     );
     let connection = Arc::new(
-        SshConnection::connect(profile, &creds, verifier)
+        SshConnection::connect(profile, credentials, verifier)
             .await
             .map_err(format_ssh_error)?,
     );
@@ -752,27 +801,54 @@ async fn dial_sftp_transport(
     ))
 }
 
+async fn lock_sftp_profile(
+    state: &AppState,
+    id_or_name: &str,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, Profile), String> {
+    let id = state.profiles.get(id_or_name).map_err(|err| err.to_string())?.id;
+    let gate = state.sessions.lock_for_profile_connection(&id).await?;
+    let profile = state.profiles.get(&id).map_err(|err| err.to_string())?;
+    if profile.id != id {
+        return Err("SFTP profile no longer exists".into());
+    }
+    Ok((gate, profile))
+}
+
 #[tauri::command]
 pub async fn sftp_connect(
     state: State<'_, AppState>,
     profile_id: String,
     host_key_policy: Option<HostKeyPolicy>,
+    terminal_session_id: Option<String>,
 ) -> Result<SftpConnectResponse, String> {
-    let profile = state.profiles.get(&profile_id).map_err(|e| e.to_string())?;
+    let (_gate, profile) = lock_sftp_profile(&state, &profile_id).await?;
+    let terminal_matches = || {
+        terminal_session_id.as_ref().is_none_or(|id| {
+            state.terminals.get(id).is_some_and(|terminal| terminal.matches_live_profile(&profile))
+        })
+    };
+    if !terminal_matches() {
+        return Err("terminal is no longer connected to this profile endpoint".into());
+    }
+    let credentials = load_ssh_credentials(&state, &profile)?;
     let (transport, home) = dial_sftp_transport(
-        state.secrets.as_ref(),
         &state.known_hosts_path,
         &profile,
+        &credentials,
         host_key_policy,
     )
     .await?;
+    if !terminal_matches() {
+        transport.disconnect_async();
+        return Err("terminal is no longer connected to this profile endpoint".into());
+    }
 
     let session_id = new_id();
     let dialer: Arc<dyn SessionDialer<SftpTransport>> = Arc::new(ProfileSftpDialer {
         profiles: Arc::clone(&state.profiles),
-        secrets: Arc::clone(&state.secrets),
         known_hosts_path: state.known_hosts_path.clone(),
-        profile_id: profile.id.clone(),
+        profile: profile.clone(),
+        credentials,
     });
     let managed = Arc::new(ReconnectableSession::new(
         session_id.clone(),
@@ -818,11 +894,12 @@ pub async fn sftp_reconnect(
         });
     }
 
-    let profile = state.profiles.get(&profile_id).map_err(|e| e.to_string())?;
+    let (_gate, profile) = lock_sftp_profile(&state, &profile_id).await?;
+    let credentials = load_ssh_credentials(&state, &profile)?;
     let (transport, home) = dial_sftp_transport(
-        state.secrets.as_ref(),
         &state.known_hosts_path,
         &profile,
+        &credentials,
         host_key_policy,
     )
     .await?;
@@ -830,9 +907,9 @@ pub async fn sftp_reconnect(
     let session_id = new_id();
     let dialer: Arc<dyn SessionDialer<SftpTransport>> = Arc::new(ProfileSftpDialer {
         profiles: Arc::clone(&state.profiles),
-        secrets: Arc::clone(&state.secrets),
         known_hosts_path: state.known_hosts_path.clone(),
-        profile_id: profile.id.clone(),
+        profile: profile.clone(),
+        credentials,
     });
     let managed = Arc::new(ReconnectableSession::new(
         session_id.clone(),
@@ -1256,8 +1333,7 @@ pub async fn sftp_copy_on_server(
 }
 
 fn is_same_remote_host(a: &SftpTransport, b: &SftpTransport) -> bool {
-    a.profile_id == b.profile_id
-        || (a.ssh_host == b.ssh_host && a.ssh_port == b.ssh_port && a.ssh_user == b.ssh_user)
+    a.ssh_host == b.ssh_host && a.ssh_port == b.ssh_port && a.ssh_user == b.ssh_user
 }
 
 fn sanitize_filename_segment(seg: &str) -> String {
@@ -1272,6 +1348,11 @@ fn sanitize_filename_segment(seg: &str) -> String {
         .collect()
 }
 
+fn overwrite_approved(overwrite: Option<bool>) -> bool {
+    // Old or partial IPC payloads carry no permission to replace a file.
+    overwrite == Some(true)
+}
+
 #[tauri::command]
 pub async fn sftp_upload_local(
     state: State<'_, AppState>,
@@ -1280,8 +1361,12 @@ pub async fn sftp_upload_local(
     remote_path: String,
     transfer_id: String,
     resume: Option<bool>,
+    overwrite: Option<bool>,
 ) -> Result<(), String> {
+    // Retrying an abandoned, unverified staging file must start from byte
+    // zero. Accept the old flag for wire compatibility, not offset resume.
     let _ = resume;
+    let overwrite = overwrite_approved(overwrite);
     let session = state.sftp.get_session(&profile_id).await?;
     let (transport, gen) = session.ensure_live().await.map_err(|msg| {
         let out = format_sftp_command_error(msg.clone(), !is_explicit_disconnect_error(&msg));
@@ -1297,6 +1382,7 @@ pub async fn sftp_upload_local(
         &remote_path,
         &transfer_id,
         &state.transfers,
+        overwrite,
     )
     .await
     {
@@ -1318,6 +1404,7 @@ pub async fn sftp_upload_local(
                 &remote_path,
                 &transfer_id,
                 &state.transfers,
+                overwrite,
             )
             .await
             {
@@ -1325,7 +1412,7 @@ pub async fn sftp_upload_local(
                 Err(err2) => {
                     let is_transport = err2.is_transport_error();
                     let msg = err2.to_string();
-                    if is_transport {
+                    if !matches!(err2, TransferError::AlreadyRunning(_)) {
                         state.transfers.finish(&transfer_id, Some(msg.clone()));
                     }
                     Err(format_sftp_command_error(msg, is_transport))
@@ -1361,7 +1448,7 @@ pub async fn sftp_download_local(
         let session = state.sftp.get_session(&profile_id).await.map_err(TransferError::Sftp)?;
         let (transport, generation) = download_transport_wait(store, &transfer_id, session.ensure_live()).await?;
         let local = PathBuf::from(&local_path);
-        let overwrite = overwrite.unwrap_or(true);
+        let overwrite = overwrite_approved(overwrite);
         match download_file_attempt(&transport.sftp, &remote_path, &local, &transfer_id, store, overwrite).await {
             Err(err) if err.is_transport_error() && !store.is_cancelled(&transfer_id) => {
                 store.reset_bytes(&transfer_id, 0);
@@ -1411,6 +1498,7 @@ pub async fn sftp_upload_bytes_begin(
     remote_path: String,
     transfer_id: Option<String>,
     total_size: Option<u64>,
+    overwrite: Option<bool>,
 ) -> Result<UploadBytesBeginResponse, String> {
     let session = state.sftp.get_session(&profile_id).await?;
     let (transport, generation) = session.ensure_live().await.map_err(|msg| {
@@ -1432,8 +1520,13 @@ pub async fn sftp_upload_bytes_begin(
                 mkdir_remote_recursive(&transport.sftp, parent).await?;
             }
         }
-        RemoteStagedFile::create_with_ssh(Arc::clone(&transport.sftp), &remote_path, &transport.connection)
-            .await
+        RemoteStagedFile::create_for_upload(
+            Arc::clone(&transport.sftp),
+            &remote_path,
+            Some(&transport.connection),
+            overwrite_approved(overwrite),
+        )
+        .await
     }
     .await;
     let mut staged = match begin {
@@ -1601,7 +1694,9 @@ pub async fn sftp_copy_remote(
     dst_profile_id: String,
     dst_path: String,
     transfer_id: String,
+    overwrite: Option<bool>,
 ) -> Result<(), String> {
+    let overwrite = overwrite_approved(overwrite);
     let src_session = state.sftp.get_session(&src_profile_id).await?;
     let dst_session = state.sftp.get_session(&dst_profile_id).await?;
 
@@ -1624,6 +1719,7 @@ pub async fn sftp_copy_remote(
         &dst_path,
         &transfer_id,
         &state.transfers,
+        overwrite,
     )
     .await
     {
@@ -1685,6 +1781,7 @@ pub async fn sftp_copy_remote(
                 &dst_path,
                 &transfer_id,
                 &state.transfers,
+                overwrite,
             )
             .await
             {
@@ -1692,7 +1789,7 @@ pub async fn sftp_copy_remote(
                 Err(err2) => {
                     let is_transport = err2.is_transport_error();
                     let msg = err2.to_string();
-                    if is_transport {
+                    if !matches!(err2, TransferError::AlreadyRunning(_)) {
                         state.transfers.finish(&transfer_id, Some(msg.clone()));
                     }
                     Err(format_sftp_command_error(msg, is_transport))
@@ -1787,6 +1884,69 @@ pub async fn sftp_extract(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn missing_or_false_overwrite_is_not_approval() {
+        assert!(!overwrite_approved(None));
+        assert!(!overwrite_approved(Some(false)));
+        assert!(overwrite_approved(Some(true)));
+    }
+
+    #[test]
+    fn reconnect_refuses_a_changed_endpoint_before_opening_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = Profile::remote_defaults();
+        original.id = "original-profile".into();
+        original.ssh_host = "server.example.com".into();
+        original.ssh_user = "user".into();
+        let dialer = ProfileSftpDialer {
+            profiles: Arc::new(FileStore::new(dir.path().join("profiles.json"))),
+            known_hosts_path: dir.path().join("known_hosts"),
+            profile: original.clone(),
+            credentials: SshCredentials::default(),
+        };
+        assert!(dialer.validate_reconnect_profile(&original).is_ok());
+        let mut edited = original.clone();
+        edited.ssh_host = "other.example.com".into();
+        assert!(dialer.validate_reconnect_profile(&edited).is_err());
+        edited.ssh_host = original.ssh_host;
+        edited.ssh_port = 2222;
+        assert!(dialer.validate_reconnect_profile(&edited).is_err());
+    }
+
+    #[test]
+    fn reconnect_never_pairs_an_old_endpoint_with_new_credentials() {
+        use core_secret::{MemoryStore, SecretStore, KEY_PASSWORD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Arc::new(FileStore::new(dir.path().join("profiles.json")));
+        let secrets = MemoryStore::new();
+        let mut original = Profile::remote_defaults();
+        original.id = "test-profile".into();
+        original.ssh_host = "old.invalid".into();
+        original.ssh_user = "test-user".into();
+        original.has_password = true;
+        profiles.save(original.clone()).unwrap();
+        secrets.set(&original.id, KEY_PASSWORD, "test-old-password").unwrap();
+        let dialer = ProfileSftpDialer {
+            profiles: Arc::clone(&profiles),
+            known_hosts_path: dir.path().join("known_hosts"),
+            profile: original.clone(),
+            credentials: crate::commands::sessions::load_ssh_credentials_from(&secrets, &original).unwrap(),
+        };
+
+        // A concurrent edit may already have written the new password while
+        // reconnect still sees the old profile metadata. Reconnect never reads it.
+        secrets.set(&original.id, KEY_PASSWORD, "test-new-password").unwrap();
+        let (profile, creds) = dialer.reconnect_snapshot().unwrap();
+        assert_eq!(profile.ssh_host, "old.invalid");
+        assert_eq!(creds.password.as_deref(), Some("test-old-password"));
+
+        let mut updated = original;
+        updated.ssh_host = "new.invalid".into();
+        profiles.save(updated).unwrap();
+        assert!(dialer.reconnect_snapshot().is_err());
+    }
 
     #[derive(Clone)]
     struct FakeTransport {

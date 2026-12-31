@@ -265,7 +265,7 @@
                 <el-input v-model="current.start_command" type="textarea" :rows="5" :placeholder="isLocalProfile ? t('launcher.placeholder.localStartCommand') : t('launcher.placeholder.startCommand')" />
               </el-form-item>
             </template>
-            <InstallerPanel v-else :profile-id="current.id" embedded can-save @applied="handleInstallerApplied" @save="saveProfile" />
+            <InstallerPanel v-else :profile-id="current.id" :profile-target="installerProfileTarget" :before-apply="ensureChangesResolved" embedded can-save @applied="handleInstallerApplied" @save="saveProfile" />
           </section>
 
           <details class="form-section form-section-collapsible">
@@ -542,7 +542,7 @@ import { isTauriRuntime, subscribeTauriSessionLogs } from '../tauriBridge'
 import { createAutoScroll } from '../autoScroll'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
 import { t } from '../i18n'
-import { notifyProfilesChanged } from '../profileEvents'
+import { notifyProfilesChanged, onProfilesChanged } from '../profileEvents'
 import InstallerPanel from './InstallerPanel.vue'
 
 type SessionPhase = 'stopped' | 'starting' | 'ready' | 'paused' | 'failed'
@@ -617,8 +617,7 @@ const profiles = ref<Profile[]>([])
 const searchQuery = ref('')
 const current = reactive<Profile>({ x11: defaultX11Config() } as Profile)
 const draftOpen = ref(false)
-const draftSnapshot = ref<Partial<Profile>>({})
-const draftSecrets = ref({ password: '', passphrase: '', securityToken: '' })
+let unsubscribeProfilesChanged: (() => void) | undefined
 const activeProfileId = ref('')
 const runningProfileIds = ref(new Set<string>())
 const statusByProfile = ref<Record<string, SessionStatus>>({})
@@ -643,13 +642,20 @@ const passphraseAction = ref<'keep' | 'replace' | 'clear'>('keep')
 const securityTokenAction = ref<'keep' | 'replace' | 'clear'>('keep')
 const savingProfile = ref(false)
 const isLocalProfile = computed(() => current.kind === 'local')
+const installerProfileTarget = computed(() => {
+  const saved = profiles.value.find(profile => profile.id === current.id)
+  if (!saved || saved.kind === 'local') return ''
+  return JSON.stringify([saved.ssh_host, saved.ssh_port, saved.ssh_user, saved.auth_method,
+    saved.private_key_path, saved.pre_start_commands])
+})
 const menuProfile = computed(() => profiles.value.find(profile => profile.id === profileMenu.profileID))
 const menuProfileIsLocal = computed(() => menuProfile.value?.kind === 'local')
 const menuProfileRunning = computed(() => Boolean(menuProfile.value?.id && runningProfileIds.value.has(menuProfile.value.id)))
 const draftActive = computed(() => draftOpen.value && !current.id)
-const draftName = computed(() => (draftActive.value ? current.name : draftSnapshot.value.name) || t('launcher.unsaved'))
+const draftName = computed(() => (draftActive.value ? current.name : '') || t('launcher.unsaved'))
 const draftSummary = computed(() => {
-  const source = draftActive.value ? current : draftSnapshot.value
+  if (!draftActive.value) return t('launcher.newProfileHint')
+  const source = current
   if (source.kind === 'local') {
     if (!source.local_host && !source.local_port) return t('launcher.newProfileHint')
     return profileSummary(source)
@@ -841,7 +847,7 @@ const isDirty = computed(() => {
 })
 
 function applyProfile(profile: Partial<Profile>) {
-  Object.assign(current, defaults.value, profile)
+  Object.assign(current, defaults.value, profile, { group: profile.group || '' })
   restoreCommandMode(profile)
   current.kind = current.kind || 'remote'
   current.local_proxy = {
@@ -931,29 +937,18 @@ function persistCommandMode(profileId = current.id) {
 }
 
 async function handleInstallerApplied(profile: Profile) {
-  applyProfile(profile)
+  if (profile.id === current.id) {
+    // Applying only changes the two commands. Preserve unrelated edits typed
+    // after the request started, and never replace a newly selected profile.
+    current.pre_start_commands = profile.pre_start_commands
+    current.start_command = profile.start_command
+  }
   await loadProfiles()
   notifyProfilesChanged()
 }
 
-function snapshotDraft() {
-  if (!draftOpen.value || current.id) return
-  draftSnapshot.value = { ...current, local_proxy: { ...current.local_proxy }, x11: { ...current.x11 } }
-  draftSecrets.value = {
-    password: passwordInput.value,
-    passphrase: passphraseInput.value,
-    securityToken: securityTokenInput.value
-  }
-}
-
 function restoreDraft() {
-  applyProfile(draftSnapshot.value)
-  passwordInput.value = draftSecrets.value.password
-  passphraseInput.value = draftSecrets.value.passphrase
-  securityTokenInput.value = draftSecrets.value.securityToken
-  passwordAction.value = passwordInput.value ? 'replace' : 'keep'
-  passphraseAction.value = passphraseInput.value ? 'replace' : 'keep'
-  securityTokenAction.value = securityTokenInput.value ? 'replace' : 'keep'
+  applyProfile({})
   logs.value = []
 }
 
@@ -999,8 +994,6 @@ async function newProfile() {
   }
   if (!(await confirmDiscardChanges())) return
   draftOpen.value = true
-  draftSnapshot.value = {}
-  draftSecrets.value = { password: '', passphrase: '', securityToken: '' }
   applyProfile({})
   logs.value = []
 }
@@ -1009,7 +1002,6 @@ async function selectProfile(profile: Profile): Promise<boolean> {
   if (Date.now() < suppressProfileClickUntil) return false
   if (profile.id === current.id) return true
   if (!(await confirmDiscardChanges())) return false
-  snapshotDraft()
   applyProfile(profile)
   // Log stream will auto-reconnect via watch on current.id
   return true
@@ -1178,6 +1170,10 @@ function openMenuProfileTerminal() {
 }
 
 function schedulePortCheck() {
+  if (portCheckTimer !== null) window.clearTimeout(portCheckTimer)
+  portCheckTimer = null
+  const seq = ++portCheckSeq
+  portConflict.value = null
   if (!tauriMode || isLocalProfile.value) {
     portConflict.value = null
     return
@@ -1188,8 +1184,6 @@ function schedulePortCheck() {
     portConflict.value = null
     return
   }
-  if (portCheckTimer !== null) window.clearTimeout(portCheckTimer)
-  const seq = ++portCheckSeq
   portCheckTimer = window.setTimeout(async () => {
     portCheckTimer = null
     try {
@@ -1311,7 +1305,7 @@ async function confirmSshConfigImport() {
     })
     sshImportDialog.visible = false
     await loadProfiles()
-    if (created.length) applyProfile(created[0])
+    if (created.length && !isDirty.value) applyProfile(created[0])
     notifyProfilesChanged()
     ElMessage.success(t('launcher.importSshConfigDone', { count: created.length }))
   } catch (error) {
@@ -1368,13 +1362,14 @@ async function saveProfile() {
     }
     if (wasDraft) {
       draftOpen.value = false
-      draftSnapshot.value = {}
-      draftSecrets.value = { password: '', passphrase: '', securityToken: '' }
     }
     if (!saved.kind || saved.kind === 'remote') {
       persistCommandMode(saved.id)
     }
     applyProfile(saved)
+    // The save succeeded already; invalidate installer evidence immediately,
+    // even if subsequently refreshing the profile list fails.
+    profiles.value = profiles.value.map(profile => profile.id === saved.id ? saved : profile)
     let postSaveError: unknown = null
     try {
       await loadProfiles()
@@ -1784,6 +1779,7 @@ onMounted(async () => {
   applyProfile({})
   await loadProfiles()
   await refreshStatus()
+  unsubscribeProfilesChanged = onProfilesChanged(() => { void loadProfiles().catch(() => undefined) })
 
   // 启动状态轮询和日志流
   pollStatus()
@@ -1801,6 +1797,8 @@ onMounted(async () => {
 
 // 清理定时器和连接
 onBeforeUnmount(() => {
+  unsubscribeProfilesChanged?.()
+  portCheckSeq += 1
   if (statusTimerId) {
     clearTimeout(statusTimerId)
   }

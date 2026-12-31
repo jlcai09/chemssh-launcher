@@ -38,6 +38,8 @@ pub fn build_probe_script(dir: &InstallDir) -> String {
     format!(
         r#"CS_DIR="{dir}"
 echo "HOME_DIR=$HOME"
+echo "UNAME_OS=$(uname -s)"
+echo "UNAME_ARCH=$(uname -m)"
 if [ -x "$CS_DIR/.venv/bin/python" ] \
    && "$CS_DIR/.venv/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1 \
    && "$CS_DIR/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
@@ -355,7 +357,8 @@ else
     elif command -v wget >/dev/null 2>&1; then
       if wget -q --timeout=15 -O "$ARCHIVE" "$url"; then ok=1; fi
     else
-      die "curl or wget is required on the server"
+      printf '[installer] curl or wget is required on the server\n' >&2
+      exit "$CS_EXIT_DOWNLOAD"
     fi
     if [ "$ok" = 1 ]; then break; fi
     say "download failed, trying next source"
@@ -581,7 +584,8 @@ else
     elif command -v wget >/dev/null 2>&1; then
       if wget -q --timeout=15 -O "$ARCHIVE" "$url"; then ok=1; fi
     else
-      die "curl or wget is required on the server"
+      printf '[installer] curl or wget is required on the server\n' >&2
+      exit "$CS_EXIT_DOWNLOAD"
     fi
     if [ "$ok" = 1 ]; then break; fi
     say "download failed, trying next source"
@@ -744,7 +748,7 @@ mod tests {
             runtime: BackendRuntime::Python,
             deps_fingerprint: "a".repeat(64),
             dependencies: std::collections::BTreeMap::new(),
-            files: vec![ArchiveFile { name: "chemssh-0.3.11.tar.gz".into(), sha256: "b".repeat(64) }],
+            files: vec![ArchiveFile { name: "chemssh-0.3.11.tar.gz".into(), sha256: "b".repeat(64), target: String::new(), os: String::new(), arch: String::new() }],
         };
         (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
     }
@@ -756,7 +760,7 @@ mod tests {
             runtime: BackendRuntime::Rust,
             deps_fingerprint: "rust-binary".into(),
             dependencies: std::collections::BTreeMap::from([("strucio".into(), "0.1.1".into())]),
-            files: vec![ArchiveFile { name: "chemssh-0.4.0.tar.gz".into(), sha256: "b".repeat(64) }],
+            files: vec![ArchiveFile { name: "chemssh-0.4.0.tar.gz".into(), sha256: "b".repeat(64), target: String::new(), os: String::new(), arch: String::new() }],
         };
         (m, InstallerOptions::default(), InstallDir::parse("~/.chemssh").unwrap())
     }

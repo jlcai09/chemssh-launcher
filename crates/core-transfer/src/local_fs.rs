@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -149,22 +150,55 @@ pub fn local_create_file(path: &Path) -> Result<(), TransferError> {
     Ok(())
 }
 
+/// Rename without replacing an existing destination, even if it appears
+/// after the UI's conflict check.
 pub fn local_rename(from: &Path, to: &Path) -> Result<(), TransferError> {
-    fs::rename(from, to)?;
+    rename_no_replace(from, to)?;
     Ok(())
 }
 
-fn strip_trailing_separators(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return path.to_path_buf();
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let mut out: Vec<_> = absolute.as_os_str().encode_wide().collect();
+        if out.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path"));
+        }
+        out.push(0);
+        Ok(out)
     }
-    // Preserve Windows drive root such as "C:\" or "C:/".
-    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        return PathBuf::from(format!("{trimmed}\\"));
+
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // Flags=0 deliberately forbids replacing the destination and moving
+    // across volumes by copy-and-delete.
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
-    PathBuf::from(trimmed)
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "safe rename is unavailable"))
+}
+
+pub fn strip_trailing_separators(path: &Path) -> PathBuf {
+    // Components removes trailing native separators without converting to
+    // Unicode or mistaking a POSIX backslash for a directory separator.
+    path.components().collect()
 }
 
 pub fn local_delete(path: &Path) -> Result<(), TransferError> {
@@ -182,29 +216,119 @@ pub fn local_delete(path: &Path) -> Result<(), TransferError> {
 }
 
 pub fn local_copy(src: &Path, dst: &Path) -> Result<(), TransferError> {
-    let meta = fs::metadata(src)?;
-    if meta.is_dir() {
-        copy_dir_recursive(src, dst)
-    } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(src, dst)?;
-        Ok(())
-    }
+    local_copy_with_hooks(src, dst, false, |_| Ok(()), || Ok(()))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), TransferError> {
-    fs::create_dir_all(dst)?;
+/// Stage an entire copy next to the destination. The progress hook receives
+/// zero at checkpoints and byte counts after writes; pre_publish is invoked
+/// once, immediately before the filesystem operation that publishes the copy.
+/// Only an explicitly approved file overwrite can replace an existing destination.
+pub fn local_copy_with_hooks(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    mut progress: impl FnMut(u64) -> Result<(), TransferError>,
+    pre_publish: impl FnOnce() -> Result<(), TransferError>,
+) -> Result<(), TransferError> {
+    let meta = fs::metadata(src)?;
+    match same_file::is_same_file(src, dst) {
+        Ok(true) => return Err(TransferError::InvalidInput("cannot copy an entry onto itself".into())),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if meta.is_dir() {
+        let source = src.canonicalize()?;
+        // Check existing ancestors before creating directories or staging to
+        // avoid recursing into the copy itself, including through an alias.
+        if parent.ancestors().any(|ancestor| {
+            let ancestor = if ancestor.as_os_str().is_empty() { Path::new(".") } else { ancestor };
+            ancestor.canonicalize().is_ok_and(|dir| dir.starts_with(&source))
+        }) {
+            return Err(TransferError::InvalidInput("cannot copy a directory into itself".into()));
+        }
+    } else if !meta.is_file() {
+        return Err(TransferError::InvalidInput("copy source must be a regular file or directory".into()));
+    }
+    if meta.is_dir() || !overwrite {
+        match fs::symlink_metadata(dst) {
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists").into()),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            Err(_) => {}
+        }
+    }
+    progress(0)?;
+    fs::create_dir_all(parent)?;
+    if meta.is_dir() {
+        let temp = tempfile::tempdir_in(parent)?;
+        let staged = temp.path().join("contents");
+        copy_dir_recursive(src, &staged, &mut progress)?;
+        pre_publish()?;
+        rename_no_replace(&staged, dst)?;
+    } else {
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        copy_file(src, staged.as_file_mut(), &mut progress)?;
+        pre_publish()?;
+        let published = if overwrite {
+            staged.persist(dst)
+        } else {
+            staged.persist_noclobber(dst)
+        };
+        published.map_err(|err| err.error)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    progress: &mut impl FnMut(u64) -> Result<(), TransferError>,
+) -> Result<(), TransferError> {
+    progress(0)?;
+    fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let target = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            copy_dir_recursive(&entry.path(), &target, progress)?;
         } else {
-            fs::copy(entry.path(), target)?;
+            let mut out = fs::OpenOptions::new().create_new(true).write(true).open(target)?;
+            copy_file(&entry.path(), &mut out, progress)?;
         }
     }
+    Ok(())
+}
+
+fn copy_file(
+    src: &Path,
+    out: &mut fs::File,
+    progress: &mut impl FnMut(u64) -> Result<(), TransferError>,
+) -> Result<(), TransferError> {
+    // Check the type before opening to avoid blocking on a FIFO.
+    if !fs::metadata(src)?.is_file() {
+        return Err(TransferError::InvalidInput("copy source must be a regular file".into()));
+    }
+    let mut input = fs::File::open(src)?;
+    let before = input.metadata()?;
+    let mut buf = vec![0; 256 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        progress(0)?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        copied += n as u64;
+        progress(n as u64)?;
+    }
+    let after = input.metadata()?;
+    if copied != before.len() || after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+        return Err(TransferError::InvalidInput("copy source changed during transfer".into()));
+    }
+    out.set_permissions(before.permissions())?;
+    out.sync_all()?;
     Ok(())
 }
 
@@ -212,6 +336,76 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), TransferError> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn delete_uses_literal_posix_backslash_not_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = dir.path().join("note");
+        let marked = dir.path().join("note\\");
+        fs::write(&ordinary, b"keep").unwrap();
+        fs::write(&marked, b"delete").unwrap();
+        local_delete(&marked).unwrap();
+        assert_eq!(fs::read(&ordinary).unwrap(), b"keep");
+        assert!(!marked.exists());
+    }
+
+    #[test]
+    fn copy_rejects_self_and_hardlink_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let link = dir.path().join("hardlink");
+        fs::write(&src, b"contents").unwrap();
+        fs::hard_link(&src, &link).unwrap();
+        assert!(local_copy(&src, &src).is_err());
+        assert!(local_copy(&src, &link).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"contents");
+    }
+
+    #[test]
+    fn staged_copy_cancellation_and_rename_collision_preserve_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("existing");
+        fs::write(&src, b"new bytes").unwrap();
+        fs::write(&dst, b"existing bytes").unwrap();
+        assert!(local_rename(&src, &dst).is_err());
+        assert!(local_copy_with_hooks(&src, &dst, true, |_| Ok(()), || Err(TransferError::Cancelled)).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"existing bytes");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(local_copy(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"existing bytes");
+        local_copy_with_hooks(&src, &dst, true, |_| Ok(()), || Ok(())).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new bytes");
+    }
+
+    #[test]
+    fn local_copy_never_clobbers_a_late_destination_without_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        fs::write(&src, b"source").unwrap();
+        let result = local_copy_with_hooks(&src, &dst, false, |_| Ok(()), || {
+            fs::write(&dst, b"arrived during copy")?;
+            Ok(())
+        });
+        assert!(matches!(result, Err(TransferError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&dst).unwrap(), b"arrived during copy");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rejects_directory_self_copy_and_cleans_failed_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::create_dir(&src).unwrap();
+        assert!(local_copy(&src, &src.join("nested/sub")).is_err());
+        assert!(!src.join("nested").exists());
+        let dst = dir.path().join("destination");
+        symlink(src.join("missing"), src.join("bad_link")).unwrap();
+        assert!(local_copy(&src, &dst).is_err());
+        assert!(!dst.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn list_local_dir_resolves_file_dir_and_broken_symlinks() {

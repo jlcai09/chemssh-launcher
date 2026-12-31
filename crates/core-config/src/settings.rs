@@ -83,6 +83,37 @@ impl Default for UISettings {
     }
 }
 
+/// Only fields submitted by this edit are changed. Window bounds are managed
+/// independently by the native window lifecycle.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UISettingsPatch {
+    pub language: Option<String>,
+    pub theme: Option<String>,
+    pub terminal_font_size: Option<u32>,
+    pub terminal_scrollback: Option<u32>,
+    pub terminal_font_family: Option<String>,
+    pub terminal_copy_on_select: Option<bool>,
+    pub auto_check_updates: Option<bool>,
+    pub close_to_tray: Option<bool>,
+    pub confirm_close_active: Option<bool>,
+}
+
+impl UISettingsPatch {
+    pub fn apply(self, settings: &mut UISettings) {
+        macro_rules! apply_fields {
+            ($($field:ident),* $(,)?) => {
+                $(if let Some(value) = self.$field { settings.$field = value; })*
+            };
+        }
+        apply_fields!(
+            language, theme, terminal_font_size, terminal_scrollback,
+            terminal_font_family, terminal_copy_on_select, auto_check_updates,
+            close_to_tray, confirm_close_active,
+        );
+    }
+}
+
 pub fn normalize_ui_language(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | LANGUAGE_SYSTEM => Some(LANGUAGE_SYSTEM),
@@ -128,6 +159,23 @@ pub fn save_ui_settings(settings: &UISettings) -> Result<(), ConfigError> {
 }
 
 pub fn save_ui_settings_file(path: &Path, settings: &UISettings) -> Result<(), ConfigError> {
+    let _guard = crate::store::lock_config_file(path)?;
+    persist_ui_settings_file(path, settings)
+}
+
+/// Atomically merge a settings change with the latest state on disk.
+pub fn update_ui_settings_file(
+    path: &Path,
+    update: impl FnOnce(&mut UISettings),
+) -> Result<UISettings, ConfigError> {
+    let _guard = crate::store::lock_config_file(path)?;
+    let mut settings = load_ui_settings_file(path)?;
+    update(&mut settings);
+    persist_ui_settings_file(path, &settings)?;
+    Ok(normalize_loaded(settings))
+}
+
+fn persist_ui_settings_file(path: &Path, settings: &UISettings) -> Result<(), ConfigError> {
     let language = normalize_ui_language(&settings.language).ok_or_else(|| {
         ConfigError::InvalidSettings(format!("unsupported UI language {:?}", settings.language))
     })?;
@@ -192,4 +240,38 @@ fn clamp_or_default(value: u32, fallback: u32, min: u32, max: u32) -> u32 {
     } else {
         value.clamp(min, max)
     }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn independent_settings_patches_preserve_all_updates_and_window_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bounds = WindowBounds { x: 10, y: 20, width: 1024, height: 768, maximized: false };
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for update in [ThemeOrBounds::Theme, ThemeOrBounds::Font, ThemeOrBounds::Bounds] {
+                let path = &path;
+                let barrier = &barrier;
+                let bounds = &bounds;
+                scope.spawn(move || {
+                    barrier.wait();
+                    update_ui_settings_file(path, |settings| match update {
+                        ThemeOrBounds::Theme => UISettingsPatch { theme: Some("dark".into()), ..Default::default() }.apply(settings),
+                        ThemeOrBounds::Font => UISettingsPatch { terminal_font_size: Some(16), ..Default::default() }.apply(settings),
+                        ThemeOrBounds::Bounds => settings.window_bounds = Some(bounds.clone()),
+                    }).unwrap();
+                });
+            }
+        });
+        let settings = load_ui_settings_file(&path).unwrap();
+        assert_eq!(settings.theme, "dark");
+        assert_eq!(settings.terminal_font_size, 16);
+        assert_eq!(settings.window_bounds, Some(bounds));
+    }
+
+    enum ThemeOrBounds { Theme, Font, Bounds }
 }

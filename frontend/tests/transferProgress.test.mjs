@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { waitForTransferProgress } from '../src/transferProgress.ts'
+import { runWithUploadConcurrency, TransferCancelledError, waitForTransferProgress } from '../src/transferProgress.ts'
 
 const snapshot = overrides => ({
   loaded: 0,
@@ -98,4 +98,27 @@ test('stop unsubscribes and ignores later snapshots', async () => {
   assert.deepEqual(seen, [1])
   assert.equal(source.unsubscribed, 1)
   assert.equal(source.active, false)
+})
+
+
+test('cancelling an active picker upload does not abort unrelated queued roots', async () => {
+  const completed = []
+  const result = await runWithUploadConcurrency(['folder/a', 'folder/b', 'other/file'], 1, async path => {
+    if (path === 'folder/a') throw new TransferCancelledError('已取消')
+    if (path === 'folder/b') throw new Error('transfer cancelled')
+    completed.push(path)
+  })
+  assert.equal(result, null)
+  assert.deepEqual(completed, ['other/file'])
+})
+
+test('ordinary transfer failures still stop pending uploads', async () => {
+  const attempted = []
+  const error = new Error('cannot upload cancel.log: permission denied')
+  const result = await runWithUploadConcurrency(['cancel.log', 'other/file'], 1, async path => {
+    attempted.push(path)
+    throw error
+  })
+  assert.equal(result, error)
+  assert.deepEqual(attempted, ['cancel.log'])
 })

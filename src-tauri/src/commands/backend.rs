@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use core_config::{load_ui_settings_file, save_ui_settings_file, Profile, UISettings};
+use core_config::{load_ui_settings_file, update_ui_settings_file, Profile, UISettings, UISettingsPatch};
 use serde::Serialize;
 #[cfg(target_os = "windows")]
 use tauri::Manager;
@@ -181,13 +181,22 @@ pub fn save_ui_settings(
     state: State<'_, AppState>,
     mut settings: UISettings,
 ) -> Result<UISettings, String> {
-    if settings.window_bounds.is_none() {
-        if let Ok(existing) = load_ui_settings_file(&state.settings_path) {
-            settings.window_bounds = existing.window_bounds;
+    update_ui_settings_file(&state.settings_path, |existing| {
+        if settings.window_bounds.is_none() {
+            settings.window_bounds = existing.window_bounds.clone();
         }
-    }
-    save_ui_settings_file(&state.settings_path, &settings).map_err(|e| e.to_string())?;
-    load_ui_settings_file(&state.settings_path).map_err(|e| e.to_string())
+        *existing = settings;
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn patch_ui_settings(
+    state: State<'_, AppState>,
+    patch: UISettingsPatch,
+) -> Result<UISettings, String> {
+    update_ui_settings_file(&state.settings_path, |settings| patch.apply(settings))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

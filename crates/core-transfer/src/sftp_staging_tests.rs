@@ -159,6 +159,10 @@ impl Handler for FakeServer {
         self.lstat(id, path).await
     }
 
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        self.lstat(id, handle).await
+    }
+
     async fn setstat(
         &mut self,
         id: u32,
@@ -262,7 +266,7 @@ async fn new_file_uses_server_mask_and_cross_copy_requests_source_mode() {
         ("upload", DEFAULT_NEW_FILE_MODE, 0o640),
         ("copy", 0o107755, 0o750),
     ] {
-        let mut staged = RemoteStagedFile::create_inner(&sftp, name, requested, None, None)
+        let mut staged = RemoteStagedFile::create_inner(&sftp, name, requested, None, None, false)
             .await
             .unwrap();
         payload(&mut staged).await;
@@ -287,7 +291,9 @@ async fn overwrite_preserves_permissions_and_leaves_original_until_commit() {
     for mode in [0o755, 0o644, 0o664, 0o4755] {
         let path = "/remote/job.sh";
         add(&entries, path, REGULAR_TYPE | mode, b"old contents");
-        let mut staged = RemoteStagedFile::create(&sftp, path).await.unwrap();
+        let mut staged = RemoteStagedFile::create_for_upload(&sftp, path, None, true)
+            .await
+            .unwrap();
         let marker = NamespaceMarker {
             path: canonical_child(&staged.directory, "namespace"),
             nonce: "abcdef0123456789".into(),
@@ -343,10 +349,49 @@ async fn destination_preflight_rejects_symlink_and_recheck_refuses_changes() {
 }
 
 #[tokio::test]
+async fn upload_and_remote_copy_require_approval_to_replace_existing_destination() {
+    let (sftp, entries) = setup(0o022, false, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("upload");
+    std::fs::write(&local, b"local data").unwrap();
+    let target = "/remote/destination";
+    let source = "/remote/source";
+    add(&entries, target, REGULAR_TYPE | 0o600, b"existing data");
+    add(&entries, source, REGULAR_TYPE | 0o600, b"remote data");
+
+    let store = TransferProgressStore::new();
+    let upload = upload_file_once(&sftp, None, &local, target, "upload", &store, false).await;
+    assert!(matches!(upload, Err(TransferError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists));
+    let copy = copy_remote_file_once(&sftp, source, &sftp, None, target, "copy", &store, false).await;
+    assert!(matches!(copy, Err(TransferError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists));
+    let entries = entries.lock().unwrap();
+    assert_eq!(entries[target].bytes, b"existing data");
+    assert_eq!(entries.len(), 2);
+}
+
+#[tokio::test]
+async fn byte_upload_begin_refuses_a_target_created_after_picker_preflight() {
+    let (sftp, entries) = setup(0o022, true, true).await;
+    let target = "/remote/selected.txt";
+    assert!(!entries.lock().unwrap().contains_key(target));
+    add(&entries, target, REGULAR_TYPE | 0o644, b"late arrival");
+    let result = RemoteStagedFile::create_for_upload(&sftp, target, None, false).await;
+    assert!(matches!(
+        result,
+        Err(TransferError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    let entries = entries.lock().unwrap();
+    assert_eq!(entries[target].bytes, b"late arrival");
+    assert_eq!(entries.len(), 1);
+}
+
+#[tokio::test]
 async fn new_target_appearing_before_commit_is_not_clobbered() {
     let (sftp, entries) = setup(0o022, false, true).await;
     let target = "/remote/target";
-    let mut staged = RemoteStagedFile::create(&sftp, target).await.unwrap();
+    let mut staged = RemoteStagedFile::create_for_upload(&sftp, target, None, false)
+        .await
+        .unwrap();
     payload(&mut staged).await;
     add(&entries, target, REGULAR_TYPE | 0o600, b"racer");
     assert!(staged.commit().await.is_err());

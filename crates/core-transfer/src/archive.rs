@@ -21,11 +21,10 @@ const ARCHIVE_NEW_SUFFIX: &str = "_new";
 /// to `archive`.
 pub fn archive_stem(entries: &[String]) -> &str {
     if entries.len() == 1 {
-        let trimmed = entries[0].trim_end_matches(['/', '\\']);
-        let base = trimmed
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty());
+        // SFTP entries use POSIX separators; a literal backslash can be
+        // part of the basename. Local callers also supply entry names.
+        let trimmed = entries[0].trim_end_matches('/');
+        let base = trimmed.rsplit('/').next().filter(|s| !s.is_empty());
         if let Some(name) = base {
             return name;
         }
@@ -382,10 +381,15 @@ pub fn build_remote_shell_command(cwd: &str, step: &ArchiveStep) -> String {
     let first: Vec<String> = step.argv.iter().map(|a| shell_quote(a)).collect();
     if let Some(second_argv) = &step.pipe_to {
         let second: Vec<String> = second_argv.iter().map(|a| shell_quote(a)).collect();
-        // Enable pipefail when the shell supports it (bash/zsh/ksh) so errors in the
-        // producer stage (e.g. missing input file or corrupt zstd stream) are never masked.
+        // POSIX sh has no pipefail and a failing "set -o pipefail"
+        // can terminate dash. Record the producer status separately.
         format!(
-            "cd {} && ( set -o pipefail 2>/dev/null || true; {} | {} )",
+            r#"cd {} && ( work=$(mktemp -d) || exit 1; trap 'rm -f -- "$work/producer"; rmdir -- "$work"' EXIT;
+                if ( if {}; then printf 0 > "$work/producer"; else printf 1 > "$work/producer"; fi ) | {}; then
+                    [ "$(cat "$work/producer")" = 0 ]
+                else
+                    exit 1
+                fi )"#,
             shell_quote(cwd),
             first.join(" "),
             second.join(" ")
@@ -405,7 +409,7 @@ pub async fn run_remote_step(
         .exec_command(&cmd)
         .await
         .map_err(|e| map_exec_archive_err(e.to_string()))?;
-    if out.exit_code.unwrap_or(0) != 0 {
+    if out.exit_code != Some(0) {
         return Err(TransferError::Archive(format!(
             "remote archive command failed (exit {:?}): {}",
             out.exit_code,
@@ -420,5 +424,78 @@ fn map_exec_archive_err(msg: String) -> TransferError {
         TransferError::Archive(msg)
     } else {
         TransferError::SftpTransport(msg)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod archive_regressions {
+    use super::*;
+
+    #[test]
+    fn remote_pipe_works_under_sh_and_detects_either_stage_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let run = |first: &str, second: &str| {
+            let step = ArchiveStep { argv: vec![first.into()], pipe_to: Some(vec![second.into()]) };
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(build_remote_shell_command(cwd, &step))
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run("true", "true"));
+        assert!(!run("false", "true"));
+        assert!(!run("true", "false"));
+    }
+
+    #[test]
+    fn remote_pipe_preserves_nonempty_binary_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"archive payload\0\xff\n";
+        std::fs::write(dir.path().join("payload"), bytes).unwrap();
+        let step = ArchiveStep {
+            argv: vec!["cat".into(), "payload".into()],
+            pipe_to: Some(vec!["cat".into()]),
+        };
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(build_remote_shell_command(dir.path().to_str().unwrap(), &step))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        assert_eq!(out.stdout, bytes);
+    }
+
+    #[test]
+    fn remote_tar_zst_roundtrip_with_installed_tools() {
+        if !command_exists_local("tar") || !command_exists_local("zstd") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"nonempty tar member\0\xff\n";
+        std::fs::write(dir.path().join("member with spaces"), data).unwrap();
+        std::fs::create_dir(dir.path().join("restored")).unwrap();
+        let steps = [
+            build_compress_step(FORMAT_TAR_ZST, "packed.tar.zst", &["member with spaces".into()]).unwrap(),
+            build_extract_step("packed.tar.zst", "restored").unwrap(),
+        ];
+        for step in steps {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(build_remote_shell_command(dir.path().to_str().unwrap(), &step))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("restored/member with spaces")).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn archive_stem_preserves_literal_backslash() {
+        assert_eq!(archive_stem(&[r"dir/a\b".into()]), r"a\b");
     }
 }

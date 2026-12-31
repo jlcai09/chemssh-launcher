@@ -18,10 +18,13 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, profile_id: &str, key: &str) -> Result<(), SecretError>;
 
     fn delete_profile_secrets(&self, profile_id: &str) -> Result<(), SecretError> {
+        let mut first_error = None;
         for key in [KEY_PASSWORD, KEY_PRIVATE_PASSPHRASE, KEY_SECURITY_TOKEN] {
-            self.delete(profile_id, key)?;
+            if let Err(err) = self.delete(profile_id, key) {
+                first_error.get_or_insert(err);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 

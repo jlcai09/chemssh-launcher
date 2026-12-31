@@ -2,49 +2,53 @@ use std::path::Path;
 
 #[cfg(target_os = "windows")]
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_EARLYFAILURE,
+        FOFX_RECYCLEONDELETE, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
     };
 
-    let abs = std::path::absolute(path)
-        .map_err(|e| format!("resolve trash path {}: {e}", path.display()))?;
-    let raw = abs.to_string_lossy();
-    let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-
-    if clean.is_empty() || clean.contains('\0') {
+    let abs = std::path::absolute(path).map_err(|e| format!("resolve trash path: {e}"))?;
+    let mut wide: Vec<_> = abs.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
         return Err("invalid path for recycle bin".into());
     }
-
-    let mut wide: Vec<u16> = clean.encode_utf16().collect();
-    wide.push(0);
     wide.push(0);
 
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: Default::default(),
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
-        fAnyOperationsAborted: false.into(),
-        hNameMappings: core::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
-    };
-
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 || op.fAnyOperationsAborted.as_bool() {
-        return Err(format!(
-            "SHFileOperationW recycle bin delete failed with code {code}"
-        ));
+    // Use IFileOperation's explicit recycle flag rather than a legacy
+    // SHFileOperation delete with best-effort undo.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(|e| format!("initialize recycle bin operation: {e}"))?;
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
     }
-    Ok(())
+    let _guard = ComGuard;
+
+    let recycle = || -> windows::core::Result<bool> {
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
+            op.SetOperationFlags(
+                FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING,
+            )?;
+            op.DeleteItem(&item, None)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+        }
+    };
+    match recycle().map_err(|e| format!("recycle bin operation failed: {e}"))? {
+        true => Ok(()),
+        false => Err("recycle bin operation was cancelled".into()),
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use core_config::{ProfileStore, new_id, proxy_env_pairs};
+use core_config::{Profile, ProfileStore, new_id, proxy_env_pairs};
 use core_ssh::{
     HostKeyPolicy, KnownHostsVerifier, PtyShellSession, ReverseProxyChannel, SendInputResult,
     ShellIntegration, SshConnection, TerminalEvent, prepare_local_x_server,
@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::commands::sessions::{format_ssh_error, load_ssh_credentials};
+use crate::commands::sftp::SftpEndpoint;
 use crate::state::{AppState, LauncherLogStore};
 
 const MAX_TERMINAL_EVENTS: usize = 4096;
@@ -300,6 +301,7 @@ enum TerminalEndpoint {
 
 pub(crate) struct ActiveTerminal {
     endpoint: TerminalEndpoint,
+    profile_binding: Option<(String, SftpEndpoint)>,
     hub: StdMutex<RawTerminalHub>,
 }
 
@@ -315,6 +317,12 @@ impl Drop for WsDetachGuard {
 }
 
 impl ActiveTerminal {
+    pub(crate) fn matches_live_profile(&self, profile: &Profile) -> bool {
+        !self.has_exited() && self.profile_binding.as_ref().is_some_and(|(id, endpoint)| {
+            id == &profile.id && endpoint == &SftpEndpoint::from_profile(profile)
+        })
+    }
+
     fn push_output(&self, data: Vec<u8>) {
         let mut guard = self.hub.lock().expect("terminal hub lock poisoned");
         guard.push_output(data);
@@ -512,6 +520,7 @@ impl TerminalManager {
                 input_tx,
                 resize_tx,
             },
+            profile_binding: None,
             hub: StdMutex::new(RawTerminalHub::default()),
         });
         self.insert(id, Arc::clone(&active));
@@ -617,6 +626,22 @@ impl TerminalManager {
         });
     }
 
+    pub(crate) async fn close_profile(&self, profile_id: &str) {
+        let active = {
+            let Ok(mut terminals) = self.terminals.write() else { return };
+            let matches: Vec<_> = terminals.iter().filter_map(|(id, terminal)| {
+                terminal.profile_binding.as_ref()
+                    .filter(|(bound, _)| bound == profile_id)
+                    .map(|_| id.clone())
+            }).collect();
+            matches.into_iter().filter_map(|id| terminals.remove(&id)).collect::<Vec<_>>()
+        };
+        for terminal in active {
+            terminal.push_exit(None, "terminal profile removed".into());
+            terminal.cleanup_resources().await;
+        }
+    }
+
     pub async fn close_all(&self) {
         let active_list: Vec<Arc<ActiveTerminal>> = match self.terminals.write() {
             Ok(mut guard) => guard.drain().map(|(_, v)| v).collect(),
@@ -636,7 +661,12 @@ pub async fn open_terminal(
     rows: Option<u32>,
     host_key_policy: Option<HostKeyPolicy>,
 ) -> Result<ShellOpenResponse, String> {
-    let profile = state.profiles.get(&profile_id).map_err(|e| e.to_string())?;
+    let id = state.profiles.get(&profile_id).map_err(|e| e.to_string())?.id;
+    let _gate = state.sessions.lock_for_profile_connection(&id).await?;
+    let profile = state.profiles.get(&id).map_err(|e| e.to_string())?;
+    if profile.id != id {
+        return Err("terminal profile no longer exists".into());
+    }
     if profile.is_local() {
         return Err("local profiles do not support SSH terminals".into());
     }
@@ -799,6 +829,7 @@ pub async fn open_terminal(
             integration,
             reverse_proxy: Mutex::new(reverse_proxy),
         },
+        profile_binding: Some((profile.id.clone(), SftpEndpoint::from_profile(&profile))),
         hub: StdMutex::new(RawTerminalHub::default()),
     });
     state
@@ -902,7 +933,7 @@ pub async fn get_terminal_cwd(
         ..
     } = &active.endpoint
     else {
-        return Ok(TerminalCwdResponse { path: "/".into() });
+        return Err("terminal working directory is unknown".into());
     };
 
     if let Some(ref integ) = integration {
@@ -911,11 +942,9 @@ pub async fn get_terminal_cwd(
         }
     }
 
-    let home = match connection.open_sftp().await {
-        Ok(sftp) => sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
-        Err(_) => "/".into(),
-    };
-    Ok(TerminalCwdResponse { path: home })
+    // The SFTP home directory is not the shell's working directory. Let
+    // the frontend keep its OSC-reported cwd or ask the user for a target.
+    Err("terminal working directory is unknown".into())
 }
 
 #[tauri::command]
@@ -979,6 +1008,35 @@ pub async fn probe_terminal_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_profile_binding_rejects_endpoint_edits_and_tears_down_only_matches() {
+        let manager = TerminalManager::default();
+        let original = Profile {
+            id: "profile-1".into(),
+            ssh_host: "server.example.com".into(),
+            ssh_user: "user".into(),
+            ..Profile::remote_defaults()
+        };
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        let terminal = Arc::new(ActiveTerminal {
+            endpoint: TerminalEndpoint::Mock { input_tx, resize_tx },
+            profile_binding: Some((original.id.clone(), SftpEndpoint::from_profile(&original))),
+            hub: StdMutex::new(RawTerminalHub::default()),
+        });
+        manager.insert("bound".into(), Arc::clone(&terminal));
+        let (_other, _input, _resize) = manager.insert_mock("unrelated".into());
+        assert!(terminal.matches_live_profile(&original));
+        let mut edited = original.clone();
+        edited.ssh_host = "other.example.com".into();
+        assert!(!terminal.matches_live_profile(&edited));
+        manager.close_profile(&original.id).await;
+        assert!(manager.get("bound").is_none());
+        assert!(manager.get("unrelated").is_some());
+        assert!(!terminal.matches_live_profile(&original));
+    }
+
 
     #[test]
     fn websocket_overflow_keeps_the_ring_replayable_and_fences_older_attempts() {

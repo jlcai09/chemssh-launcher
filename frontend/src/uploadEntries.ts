@@ -5,6 +5,44 @@ export type UploadConflictResolution = {
   applyAll: boolean
 }
 
+type UploadDestination = { name: string; is_dir: boolean; is_symlink?: boolean }
+
+// Capture only exact files already observed, before asking for approval.
+// A directory merge never authorizes every possible pathname under the root.
+export async function snapshotUploadFileConflicts(
+  paths: readonly string[],
+  rootEntries: readonly UploadDestination[],
+  listChildren: (relativeDirectory: string) => Promise<readonly UploadDestination[]>,
+): Promise<ReadonlySet<string>> {
+  const index = (entries: readonly UploadDestination[]) => new Map(entries.map(entry => [entry.name, entry] as const))
+  const known = new Map<string, ReadonlyMap<string, UploadDestination>>([['', index(rootEntries)]])
+  const missing = new Set<string>()
+  const conflicts = new Set<string>()
+
+  for (const path of paths) {
+    const parts = path.split('/')
+    const name = parts.pop()!
+    let directory = ''
+    for (const part of parts) {
+      const child = directory ? `${directory}/${part}` : part
+      if (!known.has(child) && !missing.has(child)) {
+        const entry = known.get(directory)?.get(part)
+        if (entry?.is_dir && !entry.is_symlink) known.set(child, index(await listChildren(child)))
+        else missing.add(child)
+      }
+      directory = child
+    }
+    const entry = known.get(directory)?.get(name)
+    if (entry && !entry.is_dir && !entry.is_symlink) conflicts.add(path)
+  }
+  return conflicts
+}
+
+export function authorizeUploadOverwrite(form: FormData, exactRemotePath: string) {
+  form.set('overwrite', 'true')
+  form.set('overwrite_path', exactRemotePath)
+}
+
 export type UploadEntry = {
   file: File
   relativePath: string
@@ -42,6 +80,10 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
   let invalidCount = 0
   let renamedCount = 0
   const normalized: UploadEntry[] = []
+  const destinations = new Map<string, string>()
+  const files = new Set<string>()
+  const directories = new Set<string>()
+  const collisions = new Set<string>()
 
   for (const entry of entries) {
     const originalPath = sanitizeRelativePath(entry.relativePath)
@@ -52,6 +94,22 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
       invalidCount += 1
       continue
     }
+    const originalSegments = originalPath.split('/')
+    const segments = relativePath.split('/')
+    for (let length = 1; length <= segments.length; length += 1) {
+      const original = originalSegments.slice(0, length).join('/')
+      const destination = segments.slice(0, length).join('/')
+      const prior = destinations.get(destination)
+      if (prior !== undefined && prior !== original) collisions.add(destination)
+      destinations.set(destination, original)
+      if (length === segments.length) {
+        if (files.has(destination) || directories.has(destination)) collisions.add(destination)
+        files.add(destination)
+      } else {
+        if (files.has(destination)) collisions.add(destination)
+        directories.add(destination)
+      }
+    }
     if (relativePath !== originalPath || displayPath !== originalDisplayPath) renamedCount += 1
     normalized.push({
       ...entry,
@@ -61,11 +119,11 @@ export function normalizeUploadEntries(entries: UploadEntry[]) {
     })
   }
 
-  return { entries: normalized, invalidCount, renamedCount }
+  return { entries: normalized, invalidCount, renamedCount, collisions: [...collisions] }
 }
 
 function sanitizeRelativePath(path: string) {
-  return path.replace(/\\/g, '/').split('/').filter(part => part && part !== '.' && part !== '..').join('/')
+  return path.split('/').filter(part => part && part !== '.' && part !== '..').join('/')
 }
 
 export function normalizeUploadRelativePath(path: string) {

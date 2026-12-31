@@ -2,9 +2,10 @@ import { ElMessageBox } from 'element-plus'
 import { APIError, type HostKeyInfo } from './api'
 import { t } from './i18n'
 
+export type HostKeyIdentity = Pick<HostKeyInfo, 'address' | 'key_type' | 'fingerprint'>
+export type HostKeyPolicy = 'strict' | { accept_new: HostKeyIdentity } | { replace_changed: HostKeyIdentity }
 export interface HostKeyTrustPayload {
-  accept_host_key?: boolean
-  replace_host_key?: boolean
+  host_key_policy: HostKeyPolicy
 }
 
 export function hostKeyFromError(error: unknown) {
@@ -15,6 +16,7 @@ export function hostKeyFromError(error: unknown) {
 }
 
 export async function confirmHostKey(info: HostKeyInfo): Promise<HostKeyTrustPayload> {
+  const identity = { address: info.address, key_type: info.key_type, fingerprint: info.fingerprint }
   if (!info.mismatch) {
     await ElMessageBox.confirm(
       t('launcher.hostKeyConfirm', {
@@ -26,7 +28,7 @@ export async function confirmHostKey(info: HostKeyInfo): Promise<HostKeyTrustPay
       t('launcher.hostKeyTitle'),
       { type: 'warning', customClass: 'host-key-confirm-dialog' }
     )
-    return { accept_host_key: true }
+    return { host_key_policy: { accept_new: identity } }
   }
 
   const previous = (info.previous_fingerprints || []).join('\n') || t('launcher.hostKeyPreviousUnknown')
@@ -49,5 +51,5 @@ export async function confirmHostKey(info: HostKeyInfo): Promise<HostKeyTrustPay
       closeOnPressEscape: false
     }
   )
-  return { replace_host_key: true }
+  return { host_key_policy: { replace_changed: identity } }
 }

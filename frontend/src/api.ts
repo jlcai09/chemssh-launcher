@@ -161,27 +161,4 @@ export function formatDate(value: string) {
   return date.toLocaleString('zh-CN')
 }
 
-export function baseName(path: string) {
-  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean)
-  return parts.at(-1) || path || '.'
-}
-
-export function parentPath(value: string, kind: 'local' | 'remote') {
-  const normalized = String(value || '.').replace(/\\/g, '/')
-  if (normalized === '.' || normalized === '/') return normalized
-  if (kind === 'local' && /^[A-Za-z]:\/?$/.test(normalized)) return normalized
-  const parts = normalized.split('/').filter(Boolean)
-  parts.pop()
-  if (/^[A-Za-z]:/.test(normalized)) return parts.length <= 1 ? `${parts[0]}/` : parts.join('/')
-  if (normalized.startsWith('/')) return parts.length ? `/${parts.join('/')}` : '/'
-  return parts.length ? parts.join('/') : '.'
-}
-
-export function joinPath(parent: string, name: string, kind: 'local' | 'remote') {
-  const safe = name.replace(/\\/g, '/').split('/').filter(Boolean).join('/')
-  if (!safe) return parent
-  const sep = kind === 'local' ? '\\' : '/'
-  if (!parent || parent === '.') return safe
-  if (parent.endsWith('/') || parent.endsWith('\\')) return `${parent}${safe}`
-  return `${parent}${sep}${safe}`
-}
+export { baseName, parentPath, joinPath } from './filePaths'

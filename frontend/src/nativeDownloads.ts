@@ -58,7 +58,7 @@ export function canCancelDownload(job: NativeDownloadJob): boolean {
 export function createDownloadQueue(transport: DownloadTransport, concurrency = 2) {
   const jobs = shallowRef<readonly NativeDownloadJob[]>([])
   const workers = new Map<string, Worker>()
-  const waiting: { id: string; overwrite: boolean }[] = []
+  const waiting: string[] = []
   let running = 0
 
   const current = (id: string) => jobs.value.find(job => job.id === id)
@@ -85,20 +85,21 @@ export function createDownloadQueue(transport: DownloadTransport, concurrency = 
 
   function pump() {
     while (running < concurrency && waiting.length) {
-      const next = waiting.shift()!
-      const job = current(next.id)
+      const job = current(waiting.shift()!)
       if (!job || job.state !== 'queued') continue
       running++
       update(job.id, { state: 'running', startedAt: Date.now() })
-      void run(job, next.overwrite).finally(() => { running--; pump() })
+      void run(job).finally(() => { running--; pump() })
     }
   }
 
-  async function run(job: NativeDownloadJob, overwrite: boolean) {
+  async function run(job: NativeDownloadJob) {
     let stop: (() => void) | undefined
     try {
       stop = transport.watch(job.id, snapshot => progress(job.id, snapshot))
-      await transport.run(job.sessionId, job.remotePath, job.localPath, job.id, overwrite)
+      // The native picker returns a pathname, not overwrite authorization.
+      // This also protects files created after the user closed the picker.
+      await transport.run(job.sessionId, job.remotePath, job.localPath, job.id, false)
       const row = current(job.id)
       if (row?.total) update(job.id, { loaded: row.total })
       finish(job.id, 'saved')
@@ -124,7 +125,7 @@ export function createDownloadQueue(transport: DownloadTransport, concurrency = 
       let settle!: Worker['settle']
       const done = new Promise<DownloadOutcome>(resolve => { settle = resolve })
       workers.set(job.id, { settle, done })
-      waiting.push({ id: job.id, overwrite: sources.length === 1 })
+      waiting.push(job.id)
       return done
     })
     const existingActive = jobs.value.filter(downloadActive)
@@ -138,7 +139,7 @@ export function createDownloadQueue(transport: DownloadTransport, concurrency = 
     const worker = workers.get(id)
     if (!job || !worker || !canCancelDownload(job)) return
     if (job.state === 'queued') {
-      const index = waiting.findIndex(next => next.id === id)
+      const index = waiting.indexOf(id)
       if (index !== -1) waiting.splice(index, 1)
       finish(id, 'cancelled')
       return

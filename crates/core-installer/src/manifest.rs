@@ -16,6 +16,12 @@ pub enum ManifestError {
 pub struct ArchiveFile {
     pub name: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arch: String,
 }
 
 /// Backend runtime flavor of a ChemSSH release or remote installation.
@@ -114,7 +120,10 @@ impl Manifest {
                 return Err(ManifestError::Invalid(format!("bad sha256 for {}", file.name)));
             }
         }
-        self.archive().map(|_| ())
+        if !self.files.iter().any(|file| file.name.ends_with(".tar.gz")) {
+            return Err(ManifestError::Invalid("no .tar.gz archive listed".into()));
+        }
+        Ok(())
     }
 
     pub fn is_rust(&self) -> bool {
@@ -145,13 +154,59 @@ impl Manifest {
         !self.changed_dependencies(record).is_empty()
     }
 
-    /// The `.tar.gz` release archive.
+    /// First archive for legacy callers. Installers must use `archive_for_remote`.
     pub fn archive(&self) -> Result<&ArchiveFile, ManifestError> {
         self.files
             .iter()
             .find(|f| f.name.ends_with(".tar.gz"))
             .ok_or_else(|| ManifestError::Invalid("no .tar.gz archive listed".into()))
     }
+    /// Choose an archive for the *remote* system, never the launcher's
+    /// platform or the first file in a multi-architecture manifest.
+    pub fn archive_for_remote(&self, probe: &RemoteProbe) -> Result<&ArchiveFile, ManifestError> {
+        let os = probe.os.to_ascii_lowercase();
+        let arch = match probe.arch.to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" => "x86_64",
+            "aarch64" | "arm64" => "aarch64",
+            _ => "",
+        };
+        let target = match (os.as_str(), arch) {
+            ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+            ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+            ("darwin", "x86_64") => "x86_64-apple-darwin",
+            ("darwin", "aarch64") => "aarch64-apple-darwin",
+            _ => return Err(ManifestError::Invalid(format!(
+                "unsupported remote platform: {} {}", probe.os, probe.arch
+            ))),
+        };
+        let platform = if os == "darwin" { "macos" } else { "linux" };
+        let suffix = format!("-{target}.tar.gz");
+        let mut archives = self.files.iter().filter(|file| {
+            file.name.ends_with(".tar.gz")
+                && (file.target == target || (file.target.is_empty() && file.name.ends_with(&suffix))
+                    || (file.target.is_empty() && file.os == platform && file.arch == arch))
+                && (file.os.is_empty() || file.os == platform)
+                && (file.arch.is_empty() || file.arch == arch)
+        });
+        if let Some(archive) = archives.next() {
+            if archives.next().is_none() {
+                return Ok(archive);
+            }
+            return Err(ManifestError::Invalid(format!("multiple archives for {target}")));
+        }
+        // The old Python release tarball is a platform-neutral source bundle.
+        // Restrict this fallback to the exact unqualified legacy filename.
+        if self.runtime == BackendRuntime::Python {
+            let generic = format!("chemssh-{}.tar.gz", self.version);
+            if let Some(file) = self.files.iter().find(|file| {
+                file.name == generic && file.target.is_empty() && file.os.is_empty() && file.arch.is_empty()
+            }) {
+                return Ok(file);
+            }
+        }
+        Err(ManifestError::Invalid(format!("no .tar.gz archive for remote target {target}")))
+    }
+
 }
 
 /// `install.json` written on the remote machine after each successful install or update.
@@ -175,6 +230,8 @@ pub struct InstallRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteProbe {
     pub home: String,
+    pub os: String,
+    pub arch: String,
     pub venv_ok: bool,
     pub rust_ok: bool,
     pub app_runtime: Option<BackendRuntime>,
@@ -202,6 +259,10 @@ impl RemoteProbe {
                 in_record = true;
             } else if let Some(v) = line.strip_prefix("HOME_DIR=") {
                 probe.home = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("UNAME_OS=") {
+                probe.os = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("UNAME_ARCH=") {
+                probe.arch = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("VENV_OK=") {
                 probe.venv_ok = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("RUST_OK=") {
@@ -284,12 +345,12 @@ impl Action {
 
 /// Decides what to do from a remote probe. `force_repair` always repairs/reinstalls.
 pub fn plan_probe(probe: &RemoteProbe, manifest: &Manifest, force_repair: bool) -> Action {
-    let Some(installed_version) = probe.effective_version() else {
-        return Action::Install;
-    };
     if force_repair {
         return Action::Repair;
     }
+    let Some(installed_version) = probe.effective_version() else {
+        return Action::Install;
+    };
     let installed_runtime = probe.effective_runtime().unwrap_or(BackendRuntime::Python);
     let version_cmp = compare_versions(&manifest.version, installed_version);
     if installed_runtime != manifest.runtime {
@@ -431,6 +492,9 @@ mod tests {
             files: vec![ArchiveFile {
                 name: format!("chemssh-{version}.tar.gz"),
                 sha256: FP_A.into(),
+                target: String::new(),
+                os: String::new(),
+                arch: String::new(),
             }],
         }
     }
@@ -445,6 +509,9 @@ mod tests {
             files: vec![ArchiveFile {
                 name: format!("chemssh-{version}.tar.gz"),
                 sha256: FP_A.into(),
+                target: String::new(),
+                os: String::new(),
+                arch: String::new(),
             }],
         }
     }
@@ -466,6 +533,37 @@ mod tests {
         );
         let m = Manifest::parse(&text).unwrap();
         assert_eq!(m.archive().unwrap().name, "chemssh-0.3.11.tar.gz");
+    }
+
+    #[test]
+    fn selects_tarball_for_remote_platform_not_first_entry() {
+        let files = [
+            ("x86_64-unknown-linux-musl", "linux", "x86_64"),
+            ("aarch64-unknown-linux-musl", "linux", "aarch64"),
+            ("aarch64-apple-darwin", "macos", "aarch64"),
+        ].into_iter().map(|(target, os, arch)| ArchiveFile {
+            name: format!("chemssh-0.4.2-{target}.tar.gz"),
+            sha256: FP_A.into(),
+            target: target.into(),
+            os: os.into(),
+            arch: arch.into(),
+        }).collect::<Vec<_>>();
+        let mut manifest = rust_manifest("0.4.2", "rust-binary");
+        manifest.files = files;
+        let arm = RemoteProbe::parse("UNAME_OS=Linux\nUNAME_ARCH=aarch64\n");
+        assert_eq!(manifest.archive_for_remote(&arm).unwrap().target, "aarch64-unknown-linux-musl");
+        let mac = RemoteProbe::parse("UNAME_OS=Darwin\nUNAME_ARCH=arm64\n");
+        assert_eq!(manifest.archive_for_remote(&mac).unwrap().target, "aarch64-apple-darwin");
+        let intel_mac = RemoteProbe::parse("UNAME_OS=Darwin\nUNAME_ARCH=x86_64\n");
+        assert!(manifest.archive_for_remote(&intel_mac).is_err());
+        let linux = RemoteProbe::parse("UNAME_OS=Linux\nUNAME_ARCH=x86_64\n");
+        assert_eq!(manifest.archive_for_remote(&linux).unwrap().target, "x86_64-unknown-linux-musl");
+    }
+
+    #[test]
+    fn forced_repair_wins_without_existing_version() {
+        let manifest = rust_manifest("0.4.2", "rust-binary");
+        assert_eq!(plan_probe(&RemoteProbe::default(), &manifest, true), Action::Repair);
     }
 
     #[test]

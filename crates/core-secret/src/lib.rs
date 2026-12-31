@@ -1,3 +1,4 @@
+mod file_io;
 pub mod envelope_store;
 pub mod keyring_store;
 pub mod store;
@@ -132,6 +133,33 @@ mod tests {
 
         reopened.delete("p1", KEY_PASSWORD).unwrap();
         assert_eq!(reopened.get("p1", KEY_PASSWORD).unwrap(), None);
+    }
+
+    #[test]
+    fn envelope_vault_serializes_independent_store_handles() {
+        use std::sync::{atomic::Ordering, Arc, Barrier};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("secrets.vault.json");
+        let provider = Arc::new(MemoryKeyProvider::default());
+        let start = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let provider = Arc::clone(&provider);
+                let start = Arc::clone(&start);
+                let path = &path;
+                scope.spawn(move || {
+                    let store = EnvelopeVaultStore::new(path, provider, None);
+                    start.wait();
+                    store.set(&format!("p{index}"), KEY_PASSWORD, "dummy-password").unwrap();
+                });
+            }
+        });
+        let reopened = EnvelopeVaultStore::new(&path, provider.clone(), None);
+        assert_eq!(provider.store_calls.load(Ordering::SeqCst), 1);
+        for index in 0..8 {
+            assert_eq!(reopened.get(&format!("p{index}"), KEY_PASSWORD).unwrap().as_deref(), Some("dummy-password"));
+        }
     }
 
     #[test]

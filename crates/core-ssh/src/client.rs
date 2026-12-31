@@ -11,7 +11,8 @@ use russh::keys::{
 use russh::{ChannelMsg, ChannelOpenFailure, MethodKind, Sig};
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use serde::{Deserialize, Serialize};
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
@@ -171,26 +172,196 @@ pub struct ExecOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckPortResult {
-    pub reusable: bool,
-    pub port_in_use: bool,
-    pub output: String,
-    pub exit_code: Option<u32>,
+pub enum CheckPortResult {
+    Available { workspace_root: Option<String>, dial_address: Option<SocketAddr> },
+    Reusable { workspace_root: String, verified_pid: Option<u32>, proof: Option<ConnectionProof> },
+    OccupiedVerified { workspace_root: String, verified_pid: u32, proof: Option<ConnectionProof> },
+    Rejected,
 }
 
-fn parse_check_port_in_use(output: &str) -> bool {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(in_use) = value.get("in_use").and_then(|v| v.as_bool()) {
-                return in_use;
-            }
-        }
+#[derive(Deserialize)]
+struct ReportedCheckPort {
+    status: String,
+    in_use: bool,
+    reusable: bool,
+    workspace_root: Option<String>,
+    #[serde(default)]
+    existing_workspace_root: Option<String>,
+    #[serde(default)]
+    existing_pid: Option<u32>,
+    #[serde(default)]
+    identity_verified: bool,
+    checked_address: Option<SocketAddr>,
+    existing_address: Option<SocketAddr>,
+    dial_address: Option<SocketAddr>,
+    connection_key: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionProof {
+    pub dial_address: SocketAddr,
+    key: [u8; 32],
+}
+
+impl std::fmt::Debug for ConnectionProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionProof").field("dial_address", &self.dial_address).finish_non_exhaustive()
     }
-    false
+}
+
+impl ConnectionProof {
+    pub fn from_key(dial_address: SocketAddr, key: &str) -> Option<Self> {
+        Some(Self { dial_address, key: URL_SAFE_NO_PAD.decode(key).ok()?.try_into().ok()? })
+    }
+
+    /// A challenge is credential-free. Its successful response authenticates
+    /// only the stream supplied here; callers must use that very stream.
+    pub async fn verify<S: AsyncRead + AsyncWrite + Unpin>(
+        &self, stream: &mut S, host_header: &str,
+    ) -> Result<(), SshError> {
+        use hmac::{Hmac, KeyInit, Mac};
+        use rand::{TryRng, rngs::SysRng};
+        use sha2_proof::Sha256;
+        let mut nonce = [0; 32];
+        SysRng.try_fill_bytes(&mut nonce)
+            .map_err(|_| SshError::Protocol("could not generate a connection proof challenge".into()))?;
+        if host_header.contains(['\r', '\n']) {
+            return Err(SshError::Protocol("invalid proof authority".into()));
+        }
+        let request = format!(
+            "HEAD /__chemssh_launcher_proof HTTP/1.1\r\nHost: {host_header}\r\nX-ChemSSH-Launcher-Nonce: {}\r\n\r\n",
+            URL_SAFE_NO_PAD.encode(nonce),
+        );
+        let invalid = || SshError::Protocol("ChemSSH upstream did not prove the expected instance; no credential was sent".into());
+        tokio::time::timeout(IDENTITY_FETCH_TIMEOUT, async {
+            stream.write_all(request.as_bytes()).await?;
+            stream.flush().await?;
+            let mut reader = BufReader::new(stream);
+            let mut header = Vec::new();
+            let mut line = Vec::new();
+            let mut signature = None;
+            loop {
+                line.clear();
+                let n = (&mut reader).take(8193 - header.len() as u64).read_until(b'\n', &mut line).await?;
+                if n == 0 || header.len() + n > 8192 || !line.ends_with(b"\r\n") {
+                    return Err(invalid());
+                }
+                if header.is_empty() {
+                    if !line.starts_with(b"HTTP/1.1 204 ") { return Err(invalid()); }
+                } else if line == b"\r\n" {
+                    if !reader.buffer().is_empty() { return Err(invalid()); }
+                    break;
+                } else {
+                    let text = std::str::from_utf8(&line[..line.len()-2]).map_err(|_| invalid())?;
+                    let (name, value) = text.split_once(':').ok_or_else(invalid)?;
+                    if name.eq_ignore_ascii_case("x-chemssh-launcher-signature") {
+                        if signature.is_some() { return Err(invalid()); }
+                        signature = Some(URL_SAFE_NO_PAD.decode(value.trim()).map_err(|_| invalid())?);
+                    } else if name.eq_ignore_ascii_case("connection") && value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close")) {
+                        return Err(invalid());
+                    }
+                }
+                header.extend_from_slice(&line);
+            }
+            let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("valid HMAC key");
+            mac.update(b"chemssh-proxy-connection-v1\0");
+            mac.update(&nonce);
+            mac.verify_slice(&signature.ok_or_else(invalid)?).map_err(|_| invalid())?;
+            Ok(())
+        }).await.map_err(|_| invalid())?
+    }
+}
+
+fn address_covers(bound: SocketAddr, dial: SocketAddr) -> bool {
+    bound.port() == dial.port()
+        && bound.is_ipv4() == dial.is_ipv4()
+        && !dial.ip().is_unspecified()
+        && (bound == dial || bound.ip().is_unspecified())
+}
+
+fn profile_matches_dial(profile: &Profile, dial: SocketAddr) -> bool {
+    if dial.port() != profile.remote_port || dial.ip().is_unspecified() { return false; }
+    let host = profile.remote_host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") { return dial.ip().is_loopback(); }
+    // DNS names are resolved by the authenticated remote-side check, not
+    // resolved a second time when opening the pinned numeric SSH channel.
+    host.parse::<IpAddr>().is_ok_and(|ip| ip == dial.ip()) || host.parse::<IpAddr>().is_err()
+}
+
+fn parse_check_port(output: &ExecOutput) -> CheckPortResult {
+    // Interrupted and unexpected exits are never proof. An occupied result
+    // can carry owner proof for re-checking a service we have just launched,
+    // but does not authorize reusing it in startup.
+    if !matches!(output.exit_code, Some(0 | 1)) {
+        return CheckPortResult::Rejected;
+    }
+    let mut reported = output.stdout.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.starts_with('{') {
+            Some(serde_json::from_str::<ReportedCheckPort>(line))
+        } else {
+            None
+        }
+    });
+    if let Some(candidate) = reported.next() {
+        if reported.next().is_some() {
+            return CheckPortResult::Rejected;
+        }
+        return match candidate {
+            Ok(report) => {
+                let verified_pid = report.existing_pid.filter(|pid| report.identity_verified && *pid != 0);
+                let dial = report.dial_address.filter(|dial| {
+                    report.checked_address.is_some_and(|addr| address_covers(addr, *dial))
+                        && report.existing_address.is_none_or(|addr| address_covers(addr, *dial))
+                });
+                if report.dial_address.is_some() && dial.is_none() {
+                    return CheckPortResult::Rejected;
+                }
+                let proof = dial.zip(report.connection_key.as_deref())
+                    .and_then(|(dial, key)| ConnectionProof::from_key(dial, key));
+                if report.connection_key.is_some() && (proof.is_none() || verified_pid.is_none() || report.existing_address.is_none()) {
+                    return CheckPortResult::Rejected;
+                }
+                match (output.exit_code, report.status.as_str(), report.in_use, report.reusable) {
+                    (Some(0), "available", false, false) => CheckPortResult::Available {
+                        workspace_root: report.workspace_root.filter(|root| root.starts_with('/')),
+                        dial_address: dial,
+                    },
+                    (Some(0), "reusable", true, true) => report.existing_workspace_root
+                        .or_else(|| verified_pid.is_none().then_some(report.workspace_root).flatten())
+                        .filter(|root| root.starts_with('/'))
+                        .map(|workspace_root| CheckPortResult::Reusable { workspace_root, verified_pid, proof })
+                        .unwrap_or(CheckPortResult::Rejected),
+                    (Some(1), "occupied", true, false) => report.existing_workspace_root
+                        .filter(|root| root.starts_with('/'))
+                        .zip(verified_pid)
+                        .map(|(workspace_root, verified_pid)| CheckPortResult::OccupiedVerified { workspace_root, verified_pid, proof })
+                        .unwrap_or(CheckPortResult::Rejected),
+                    _ => CheckPortResult::Rejected,
+                }
+            },
+            Err(_) => CheckPortResult::Rejected,
+        };
+    }
+
+    if output.exit_code != Some(0) {
+        return CheckPortResult::Rejected;
+    }
+    // Older ChemSSH still emits the two success messages on stdout. In reuse
+    // mode require a reported workspace and verify it against live identity.
+    let lines: Vec<_> = output.stdout.lines().map(str::trim).collect();
+    if lines.iter().any(|line| {
+        line.starts_with("Port ") && line.ends_with(" is used by a reusable ChemSSH server.")
+    }) {
+        return lines.iter().find_map(|line| line.strip_prefix("Workspace: "))
+            .filter(|root| root.starts_with('/'))
+            .map(|workspace_root| CheckPortResult::Reusable { workspace_root: workspace_root.into(), verified_pid: None, proof: None })
+            .unwrap_or(CheckPortResult::Rejected);
+    }
+    if lines.iter().any(|line| line.starts_with("Port ") && line.ends_with(" is available.")) {
+        return CheckPortResult::Available { workspace_root: None, dial_address: None };
+    }
+    CheckPortResult::Rejected
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -727,17 +898,16 @@ impl SshConnection {
     ) -> Result<CheckPortResult, SshError> {
         let cmd = wrap_posix_sh(&assemble_check_port_command(profile, proxy_env));
         let output = self.exec_command_timeout(&cmd, CHECK_PORT_TIMEOUT).await?;
-        let combined = format!("{}\n{}", output.stdout, output.stderr);
-        let reusable = combined
-            .to_ascii_lowercase()
-            .contains("used by a reusable chemssh server");
-        let port_in_use = reusable || parse_check_port_in_use(&output.stdout);
-        Ok(CheckPortResult {
-            reusable,
-            port_in_use,
-            output: combined.trim().to_string(),
-            exit_code: output.exit_code,
-        })
+        let report = parse_check_port(&output);
+        let dial = match &report {
+            CheckPortResult::Available { dial_address, .. } => *dial_address,
+            CheckPortResult::Reusable { proof, .. } | CheckPortResult::OccupiedVerified { proof, .. } => proof.as_ref().map(|p| p.dial_address),
+            CheckPortResult::Rejected => None,
+        };
+        if dial.is_some_and(|dial| !profile_matches_dial(profile, dial)) {
+            return Ok(CheckPortResult::Rejected);
+        }
+        Ok(report)
     }
 
     pub async fn start_remote_chemssh(
@@ -754,6 +924,26 @@ impl SshConnection {
     > {
         let cmd = wrap_posix_sh(&assemble_remote_command(profile, proxy_env));
         self.start_remote_process(&cmd).await
+    }
+
+    pub async fn stop_owned_remote(
+        &self, profile: &Profile, proxy_env: &[EnvPair], proof: &ConnectionProof,
+    ) -> Result<(), SshError> {
+        if !profile_matches_dial(profile, proof.dial_address) {
+            return Err(SshError::Protocol("remote stop address changed".into()));
+        }
+        let command = wrap_posix_sh(&format!(
+            "export CHEMSSH_LAUNCHER_STOP=1\n{}",
+            assemble_check_port_command(profile, proxy_env),
+        ));
+        // The secret is stdin, never a command argument or log entry.
+        let expected_key = format!("{}\n", URL_SAFE_NO_PAD.encode(proof.key));
+        let output = self.exec_with_stdin(&command, expected_key.as_bytes(), REMOTE_KILL_TIMEOUT).await?;
+        if output.exit_code == Some(0) && output.stdout.lines().any(|line| line.trim() == "ChemSSH instance acknowledged stop.") {
+            Ok(())
+        } else {
+            Err(SshError::Protocol("remote ChemSSH owner did not acknowledge stop".into()))
+        }
     }
 
     pub async fn stop_remote_pid(&self, pid: u32) -> Result<ExecOutput, SshError> {
@@ -783,7 +973,16 @@ impl SshConnection {
         token: Option<&str>,
     ) -> Result<ChemSshIdentity, SshError> {
         let channel = self.open_direct_tcpip(remote_host, remote_port).await?;
-        fetch_identity_over_stream(channel.into_stream(), remote_host, remote_port, token).await
+        fetch_identity_over_stream(channel.into_stream(), remote_host, remote_port, token, None).await
+    }
+
+    pub async fn fetch_owned_remote_identity(
+        &self, proof: &ConnectionProof, token: Option<&str>,
+    ) -> Result<ChemSshIdentity, SshError> {
+        let address = proof.dial_address;
+        let host = address.ip().to_string();
+        let stream = self.open_direct_tcpip(&host, address.port()).await?.into_stream();
+        fetch_identity_over_stream(stream, &host, address.port(), token, Some(proof)).await
     }
 
     async fn open_sftp_channel(&self) -> Result<russh::Channel<client::Msg>, SshError> {
@@ -879,6 +1078,9 @@ impl SshConnection {
         &self,
         local_proxy_addr: String,
     ) -> Result<ReverseProxyChannel, SshError> {
+        if !local_proxy_reachable(&local_proxy_addr).await {
+            return Err(SshError::ReverseProxy("local proxy target is not reachable".into()));
+        }
         self.set_reverse_proxy_target(Some(local_proxy_addr));
         let start_result = tokio::time::timeout(
             SSH_GLOBAL_REQUEST_TIMEOUT,
@@ -1036,6 +1238,160 @@ impl SshConnection {
     }
 }
 
+pub async fn local_proxy_reachable(addr: &str) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalControlIdentity {
+    pub dial_address: SocketAddr,
+    pub pid: u32,
+    pub workspace_root: String,
+    pub auth_required: bool,
+    pub proof: Option<ConnectionProof>,
+    #[cfg(any(unix, windows))]
+    control_socket: PathBuf,
+    #[cfg(windows)]
+    control_address: SocketAddr,
+}
+
+#[cfg(windows)]
+#[path = "windows_control.rs"]
+mod windows_control;
+#[cfg(windows)]
+pub use windows_control::{fetch_local_control_identity, stop_owned_local_instance};
+
+#[cfg(unix)]
+pub async fn fetch_local_control_identity(host: &str, port: u16) -> Option<LocalControlIdentity> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use tokio::net::{lookup_host, UnixStream};
+
+    #[derive(Deserialize)]
+    struct ControlReport {
+        app: String,
+        address: SocketAddr,
+        pid: u32,
+        workspace_root: String,
+        auth_required: bool,
+        connection_key: Option<String>,
+    }
+
+    extern "C" { fn geteuid() -> u32; }
+    // SAFETY: this libc call reads only the calling process's effective UID.
+    let uid = unsafe { geteuid() };
+    let directory = PathBuf::from(format!("/tmp/chemssh-control-{uid}"));
+    let dir = std::fs::symlink_metadata(&directory).ok()?;
+    if !dir.file_type().is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
+        return None;
+    }
+    tokio::time::timeout(Duration::from_millis(650), async {
+        let host = match host.trim_matches(['[', ']']) {
+            "0.0.0.0" => "127.0.0.1",
+            "::" => "::1",
+            value => value,
+        };
+        let targets = lookup_host((host, port)).await.ok()?;
+        for target in targets.filter(|addr| addr.ip().is_loopback()) {
+            let wildcard = match target {
+                SocketAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            };
+            for ip in [target.ip(), wildcard] {
+                let raw = match ip {
+                    IpAddr::V4(ip) => hex::encode(ip.octets()),
+                    IpAddr::V6(ip) => hex::encode(ip.octets()),
+                };
+                let path = directory.join(format!("tcp-{raw}-{port}.sock"));
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+                if !metadata.file_type().is_socket() || metadata.uid() != uid
+                    || metadata.mode() & 0o077 != 0
+                {
+                    continue;
+                }
+                let Ok(stream) = UnixStream::connect(&path).await else { continue };
+                let Ok(peer) = stream.peer_cred() else { continue };
+                if peer.uid() != uid { continue }
+                let mut serialized = Vec::new();
+                if stream.take((IDENTITY_RESPONSE_MAX_BYTES + 1) as u64).read_to_end(&mut serialized).await.is_err()
+                    || serialized.len() > IDENTITY_RESPONSE_MAX_BYTES
+                {
+                    continue;
+                }
+                let Ok(report) = serde_json::from_slice::<ControlReport>(&serialized) else { continue };
+                if report.app == "chemssh"
+                    && report.address == SocketAddr::new(ip, port)
+                    && report.pid != 0
+                    && peer.pid().is_none_or(|pid| u32::try_from(pid) == Ok(report.pid))
+                    && report.workspace_root.starts_with('/')
+                {
+                    return Some(LocalControlIdentity {
+                        dial_address: target,
+                        pid: report.pid,
+                        workspace_root: report.workspace_root,
+                        auth_required: report.auth_required,
+                        proof: report.connection_key.as_deref().and_then(|key| ConnectionProof::from_key(target, key)),
+                        control_socket: path,
+                    });
+                }
+            }
+        }
+        None
+    }).await.ok().flatten()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn fetch_local_control_identity(_host: &str, _port: u16) -> Option<LocalControlIdentity> {
+    None
+}
+
+/// Stop a reused local instance over its owner-only socket, not by a PID
+/// obtained from an HTTP response (or a PID that may just have been recycled).
+#[cfg(unix)]
+pub async fn stop_owned_local_instance(owner: &LocalControlIdentity) -> Result<(), SshError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use tokio::net::UnixStream;
+    extern "C" { fn geteuid() -> u32; }
+    let uid = unsafe { geteuid() };
+    let changed = || SshError::Protocol("local ChemSSH instance changed or did not acknowledge stop".into());
+    let proof = owner.proof.as_ref().ok_or_else(changed)?;
+    let key = URL_SAFE_NO_PAD.encode(proof.key);
+    let dir = owner.control_socket.parent().ok_or_else(changed)?;
+    let parent = std::fs::symlink_metadata(dir)?;
+    let socket = std::fs::symlink_metadata(&owner.control_socket)?;
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0
+        || !socket.file_type().is_socket() || socket.uid() != uid || socket.mode() & 0o077 != 0
+    { return Err(changed()); }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let stream = UnixStream::connect(&owner.control_socket).await?;
+        let peer = stream.peer_cred()?;
+        if peer.uid() != uid || peer.pid().is_some_and(|pid| u32::try_from(pid) != Ok(owner.pid)) {
+            return Err(changed());
+        }
+        let mut stream = BufReader::new(stream);
+        let mut reply = Vec::new();
+        (&mut stream).take((IDENTITY_RESPONSE_MAX_BYTES + 1) as u64).read_until(b'\n', &mut reply).await?;
+        let identity: serde_json::Value = serde_json::from_slice(&reply).map_err(|_| changed())?;
+        if identity["app"].as_str() != Some("chemssh")
+            || identity["pid"].as_u64() != Some(u64::from(owner.pid))
+            || identity["workspace_root"].as_str() != Some(owner.workspace_root.as_str())
+            || identity["connection_key"].as_str() != Some(key.as_str())
+        { return Err(changed()); }
+        stream.get_mut().write_all(format!("stop {key}\n").as_bytes()).await?;
+        reply.clear();
+        (&mut stream).take(16).read_until(b'\n', &mut reply).await?;
+        if reply != b"stopping\n" { return Err(changed()); }
+        Ok(())
+    }).await.map_err(|_| changed())?
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn stop_owned_local_instance(_owner: &LocalControlIdentity) -> Result<(), SshError> {
+    Err(SshError::Protocol("owner-only local stop is unavailable on this platform".into()))
+}
+
 pub async fn fetch_local_identity(
     host: &str,
     port: u16,
@@ -1051,7 +1407,18 @@ pub async fn fetch_local_identity(
         .map_err(|_| SshError::Timeout(IDENTITY_FETCH_TIMEOUT))?
         .map_err(|e| SshError::Protocol(format!("connect local identity endpoint: {e}")))?;
 
-    fetch_identity_over_stream(stream, host, port, token).await
+    fetch_identity_over_stream(stream, host, port, token, None).await
+}
+
+pub async fn fetch_owned_local_identity(
+    proof: &ConnectionProof, token: Option<&str>,
+) -> Result<ChemSshIdentity, SshError> {
+    let address = proof.dial_address;
+    let stream = tokio::time::timeout(IDENTITY_FETCH_TIMEOUT, TcpStream::connect(address))
+        .await
+        .map_err(|_| SshError::Timeout(IDENTITY_FETCH_TIMEOUT))?
+        .map_err(|e| SshError::Protocol(format!("connect local identity endpoint: {e}")))?;
+    fetch_identity_over_stream(stream, &address.ip().to_string(), address.port(), token, Some(proof)).await
 }
 
 async fn fetch_identity_over_stream<S>(
@@ -1059,13 +1426,24 @@ async fn fetch_identity_over_stream<S>(
     host: &str,
     port: u16,
     token: Option<&str>,
+    proof: Option<&ConnectionProof>,
 ) -> Result<ChemSshIdentity, SshError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A non-success HTTP response is evidence of liveness only when the
+    // owner proof has authenticated this very connection first.
+    if let Some(proof) = proof {
+        proof.verify(&mut stream, &proof.dial_address.to_string()).await?;
+    }
     tokio::time::timeout(IDENTITY_FETCH_TIMEOUT, async {
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let mut req = format!(
-            "GET /api/system/identity HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/{}\r\n",
+            "GET /api/system/identity HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: chemssh-launcher/{}\r\n",
             env!("CARGO_PKG_VERSION")
         );
         if let Some(tok) = token {
@@ -1103,9 +1481,10 @@ where
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| SshError::Protocol(format!("malformed HTTP status line: {status_line}")))?;
         if !(200..=299).contains(&status_code) {
-            return Err(SshError::Protocol(format!(
-                "identity endpoint returned HTTP {status_code}"
-            )));
+            return Err(SshError::IdentityHttpStatus {
+                status: status_code,
+                owner_verified: proof.is_some(),
+            });
         }
 
         let is_chunked = lines.any(|l| {
@@ -1470,6 +1849,7 @@ mod tests {
     #[derive(Clone)]
     struct CheckPortBehavior {
         reusable: bool,
+        identity_target: Option<SocketAddr>,
     }
 
     struct CheckPortServer {
@@ -1510,6 +1890,27 @@ mod tests {
             Ok(())
         }
 
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<server::Msg>,
+            host: &str,
+            port: u32,
+            _origin_host: &str,
+            _origin_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let Some(target) = self.behavior.identity_target else { return Ok(()) };
+            assert_eq!(host, target.ip().to_string());
+            assert_eq!(port, u32::from(target.port()));
+            let mut endpoint = TcpStream::connect(target).await.unwrap();
+            reply.accept().await;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut endpoint).await;
+            });
+            Ok(())
+        }
+
         async fn exec_request(
             &mut self,
             channel: ChannelId,
@@ -1522,7 +1923,7 @@ mod tests {
             if self.behavior.reusable {
                 session.data(
                     channel,
-                    b"Port 8888 is already used by a reusable ChemSSH server\n".as_slice(),
+                    b"{\"status\":\"reusable\",\"in_use\":true,\"reusable\":true,\"workspace_root\":\"/home/user/project\"}\n".as_slice(),
                 )?;
                 session.exit_status_request(channel, 0)?;
             } else {
@@ -1539,13 +1940,13 @@ mod tests {
     async fn run_check_port_command_detects_reusable_server() {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let cfg = Arc::new(server::Config {
-            keys: vec![key],
+            keys: vec![key.clone()],
             ..Default::default()
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut srv = CheckPortServer {
-            behavior: CheckPortBehavior { reusable: true },
+            behavior: CheckPortBehavior { reusable: true, identity_target: None },
         };
         tokio::spawn(async move {
             let _ = srv.run_on_socket(cfg, &listener).await;
@@ -1556,7 +1957,9 @@ mod tests {
             kh_dir.path().join("kh"),
             "127.0.0.1",
             addr.port(),
-            crate::HostKeyPolicy::AcceptNew,
+            crate::HostKeyPolicy::AcceptNew(
+                crate::ExpectedHostKey::for_key("127.0.0.1", addr.port(), key.public_key()),
+            ),
         );
         let handler = SshClientHandler::new(
             verifier,
@@ -1574,23 +1977,206 @@ mod tests {
         let mut profile = Profile::remote_defaults();
         profile.start_command = "chemssh --config config.yaml".into();
         let res = ssh_conn.run_check_port_command(&profile, &[]).await.unwrap();
-        assert!(res.reusable);
-        assert!(res.port_in_use);
-        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(
+            res,
+            CheckPortResult::Reusable { workspace_root: "/home/user/project".into(), verified_pid: None, proof: None }
+        );
     }
 
     #[test]
-    fn parses_rust_check_port_json_output() {
-        assert!(parse_check_port_in_use(
-            "{\"host\":\"127.0.0.1\",\"port\":8888,\"in_use\":true}\n"
+    fn port_check_requires_consistent_success_and_workspace() {
+        let parse = |stdout: &str, exit_code, stderr: &str| parse_check_port(&ExecOutput {
+            stdout: stdout.into(), stderr: stderr.into(), exit_code,
+        });
+        let available = r#"{"status":"available","in_use":false,"reusable":false,"workspace_root":null}"#;
+        let reusable = r#"{"status":"reusable","in_use":true,"reusable":true,"workspace_root":"/home/user/project"}"#;
+        let actual_workspace = r#"{"status":"reusable","in_use":true,"reusable":true,"workspace_root":"/requested","existing_workspace_root":"/running","identity_verified":true,"existing_pid":42}"#;
+        let occupied_proof = r#"{"status":"occupied","in_use":true,"reusable":false,"workspace_root":"/running","existing_workspace_root":"/running","identity_verified":true,"existing_pid":42}"#;
+        assert_eq!(parse(actual_workspace, Some(0), ""), CheckPortResult::Reusable {
+            workspace_root: "/running".into(), verified_pid: Some(42), proof: None,
+        });
+        assert_eq!(parse(occupied_proof, Some(1), ""), CheckPortResult::OccupiedVerified {
+            workspace_root: "/running".into(), verified_pid: 42, proof: None,
+        });
+        assert_eq!(parse(actual_workspace, Some(1), ""), CheckPortResult::Rejected);
+        assert_eq!(parse(occupied_proof, Some(0), ""), CheckPortResult::Rejected);
+        let occupied = r#"{"status":"occupied","in_use":true,"reusable":false,"workspace_root":"/home/user/other"}"#;
+        assert_eq!(parse(available, Some(0), ""), CheckPortResult::Available { workspace_root: None, dial_address: None });
+        assert_eq!(
+            parse(reusable, Some(0), ""),
+            CheckPortResult::Reusable { workspace_root: "/home/user/project".into(), verified_pid: None, proof: None },
+        );
+        for (out, code, err) in [
+            (reusable, Some(1), ""),
+            (occupied, Some(0), ""),
+            (available, None, ""),
+            ("", Some(1), "Port 8888 on 127.0.0.1 is already in use."),
+            ("", Some(0), ""),
+            ("Port 8888 on 127.0.0.1 is used by a reusable ChemSSH server.", Some(0), ""),
+        ] {
+            assert_eq!(parse(out, code, err), CheckPortResult::Rejected);
+        }
+        assert_eq!(
+            parse("Port 8888 on 127.0.0.1 is available.", Some(0), ""),
+            CheckPortResult::Available { workspace_root: None, dial_address: None },
+        );
+        assert_eq!(
+            parse("Port 8888 on 127.0.0.1 is used by a reusable ChemSSH server.\nWorkspace: /home/user/project", Some(0), ""),
+            CheckPortResult::Reusable { workspace_root: "/home/user/project".into(), verified_pid: None, proof: None },
+        );
+    }
+
+    #[test]
+    fn port_proof_cannot_be_used_for_a_different_remote_address() {
+        let key = URL_SAFE_NO_PAD.encode([2; 32]);
+        let parse = |bound: &str, dial: &str| parse_check_port(&ExecOutput {
+            stdout: serde_json::json!({
+                "status":"reusable", "in_use":true, "reusable":true,
+                "workspace_root":"/requested", "existing_workspace_root":"/running",
+                "identity_verified":true, "existing_pid":42,
+                "checked_address":bound, "existing_address": bound, "dial_address": dial,
+                "connection_key":key,
+            }).to_string(), stderr: String::new(), exit_code: Some(0)
+        });
+        assert_eq!(parse("127.0.0.1:8888", "127.0.0.1:8889"), CheckPortResult::Rejected);
+        assert_eq!(parse("127.0.0.1:8888", "127.0.0.2:8888"), CheckPortResult::Rejected);
+        let res = parse("0.0.0.0:8888", "127.0.0.1:8888");
+        let CheckPortResult::Reusable { proof: Some(proof), workspace_root, .. } = res else { panic!("expected owned instance") };
+        assert_eq!(workspace_root, "/running");
+        let mut profile = Profile::remote_defaults();
+        profile.remote_port = 8888;
+        assert!(profile_matches_dial(&profile, proof.dial_address));
+        profile.remote_host = "127.0.0.2".into();
+        assert!(!profile_matches_dial(&profile, proof.dial_address));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_endpoint_replacement_receives_only_a_challenge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(sock);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                request.push_str(&line);
+                if line == "\r\n" { break; }
+            }
+            assert!(request.starts_with("HEAD /__chemssh_launcher_proof"));
+            assert!(!request.contains("private-token"));
+            socket.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nX-ChemSSH-Launcher-Signature: invalid\r\n\r\n").await.unwrap();
+            let mut extra = Vec::new();
+            socket.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty(), "credentials or API dispatched before proof");
+        });
+        let proof = ConnectionProof::from_key(addr, &URL_SAFE_NO_PAD.encode([5; 32])).unwrap();
+        assert!(fetch_owned_local_identity(&proof, Some("private-token")).await.unwrap_err().to_string().contains("no credential was sent"));
+        server.await.unwrap();
+    }
+
+
+    #[tokio::test]
+    async fn local_and_ssh_identity_preserve_proof_backed_http_auth_status() {
+        use hmac::{Hmac, KeyInit, Mac};
+
+        async fn request_headers<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> String {
+            let mut header = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { return header; }
+                header.push_str(&line);
+            }
+        }
+
+        const KEY: [u8; 32] = [8; 32];
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = endpoint.local_addr().unwrap();
+        let endpoint_task = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (sock, _) = endpoint.accept().await.unwrap();
+                let mut socket = BufReader::new(sock);
+                let mut headers = request_headers(&mut socket).await;
+                if headers.starts_with("HEAD /__chemssh_launcher_proof ") {
+                    assert!(!headers.contains("X-ChemSSH-Token"));
+                    let nonce = headers.lines().find_map(|line| {
+                        line.strip_prefix("X-ChemSSH-Launcher-Nonce: ")
+                    }).unwrap();
+                    let mut mac = Hmac::<sha2_proof::Sha256>::new_from_slice(&KEY).unwrap();
+                    mac.update(b"chemssh-proxy-connection-v1\0");
+                    mac.update(&URL_SAFE_NO_PAD.decode(nonce).unwrap());
+                    let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+                    socket.get_mut().write_all(format!(
+                        "HTTP/1.1 204 No Content\r\nX-ChemSSH-Launcher-Signature: {signature}\r\n\r\n"
+                    ).as_bytes()).await.unwrap();
+                    headers = request_headers(&mut socket).await;
+                }
+                assert!(headers.starts_with("GET /api/system/identity "));
+                let supplied = headers.lines().find_map(|line| line.strip_prefix("X-ChemSSH-Token: "));
+                let (status, body) = match supplied {
+                    None => ("401 Unauthorized", ""),
+                    Some("saved-token") => ("200 OK", r#"{"app":"chemssh","pid":42,"workspace_root":"/owned"}"#),
+                    Some(_) => ("403 Forbidden", ""),
+                };
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let proof = ConnectionProof::from_key(target, &URL_SAFE_NO_PAD.encode(KEY)).unwrap();
+
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new(server::Config { keys: vec![host_key.clone()], ..Default::default() });
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_address = ssh_listener.local_addr().unwrap();
+        let mut server = CheckPortServer {
+            behavior: CheckPortBehavior { reusable: false, identity_target: Some(target) },
+        };
+        let ssh_task = tokio::spawn(async move {
+            let _ = server.run_on_socket(config, &ssh_listener).await;
+        });
+        let known_hosts = tempfile::tempdir().unwrap();
+        let verifier = KnownHostsVerifier::new(
+            known_hosts.path().join("known_hosts"), "127.0.0.1", ssh_address.port(),
+            crate::HostKeyPolicy::AcceptNew(crate::ExpectedHostKey::for_key(
+                "127.0.0.1", ssh_address.port(), host_key.public_key(),
+            )),
+        );
+        let handler = SshClientHandler::new(
+            verifier, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)),
+        );
+        let mut handle = russh::client::connect(
+            Arc::new(russh::client::Config::default()), ssh_address, handler,
+        ).await.unwrap();
+        assert!(handle.authenticate_none("user").await.unwrap().success());
+        let ssh = SshConnection::from_raw_handle(handle);
+
+        for (token, expected_status) in [(None, 401), (Some("wrong"), 403)] {
+            for response in [
+                fetch_owned_local_identity(&proof, token).await,
+                ssh.fetch_owned_remote_identity(&proof, token).await,
+            ] {
+                assert!(matches!(
+                    response, Err(SshError::IdentityHttpStatus { status, owner_verified: true })
+                        if status == expected_status
+                ), "{response:?}");
+            }
+        }
+        for response in [
+            fetch_owned_local_identity(&proof, Some("saved-token")).await,
+            ssh.fetch_owned_remote_identity(&proof, Some("saved-token")).await,
+        ] {
+            assert_eq!(response.unwrap().pid, 42);
+        }
+        assert!(matches!(
+            fetch_local_identity("127.0.0.1", target.port(), None).await,
+            Err(SshError::IdentityHttpStatus { status: 401, owner_verified: false })
         ));
-        assert!(parse_check_port_in_use(
-            "noise line\n{\"host\":\"127.0.0.1\",\"in_use\":true,\"port\":8888}\n"
-        ));
-        assert!(!parse_check_port_in_use(
-            "{\"host\":\"127.0.0.1\",\"port\":8888,\"in_use\":false}\n"
-        ));
-        assert!(!parse_check_port_in_use("Port 8888 is free\n"));
+        endpoint_task.await.unwrap();
+        ssh_task.abort();
     }
 
     #[tokio::test]
@@ -1801,7 +2387,7 @@ mod tests {
     async fn password_auth_falls_back_to_keyboard_interactive() {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
+            keys: vec![host_key.clone()],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(10)),
             ..Default::default()
@@ -1822,7 +2408,9 @@ mod tests {
             kh_dir.path().join("kh"),
             "127.0.0.1",
             addr.port(),
-            crate::HostKeyPolicy::AcceptNew,
+            crate::HostKeyPolicy::AcceptNew(
+                crate::ExpectedHostKey::for_key("127.0.0.1", addr.port(), host_key.public_key()),
+            ),
         );
         let mut profile = Profile::remote_defaults();
         profile.ssh_host = "127.0.0.1".into();
@@ -1851,7 +2439,7 @@ mod tests {
             .unwrap();
 
         let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
+            keys: vec![host_key.clone()],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(10)),
             ..Default::default()
@@ -1872,7 +2460,9 @@ mod tests {
             kh_dir.path().join("kh"),
             "127.0.0.1",
             addr.port(),
-            crate::HostKeyPolicy::AcceptNew,
+            crate::HostKeyPolicy::AcceptNew(
+                crate::ExpectedHostKey::for_key("127.0.0.1", addr.port(), host_key.public_key()),
+            ),
         );
         let mut profile = Profile::remote_defaults();
         profile.ssh_host = "127.0.0.1".into();
@@ -1890,7 +2480,7 @@ mod tests {
     async fn connection_liveness_and_probe_reflect_disconnect() {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
+            keys: vec![host_key.clone()],
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(10)),
             ..Default::default()
@@ -1911,7 +2501,9 @@ mod tests {
             kh_dir.path().join("kh"),
             "127.0.0.1",
             addr.port(),
-            crate::HostKeyPolicy::AcceptNew,
+            crate::HostKeyPolicy::AcceptNew(
+                crate::ExpectedHostKey::for_key("127.0.0.1", addr.port(), host_key.public_key()),
+            ),
         );
         let mut profile = Profile::remote_defaults();
         profile.ssh_host = "127.0.0.1".into();

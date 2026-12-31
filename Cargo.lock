@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "chemssh-launcher-tauri"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -539,7 +539,9 @@ dependencies = [
  "core-ssh",
  "core-transfer",
  "flate2",
+ "gio",
  "hex",
+ "hmac",
  "http",
  "http-body-util",
  "hyper",
@@ -550,6 +552,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "tauri",
  "tauri-build",
@@ -633,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -696,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "core-installer"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "core-config",
  "serde",
@@ -706,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "core-secret"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
@@ -721,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "core-session"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -730,12 +733,13 @@ dependencies = [
 
 [[package]]
 name = "core-ssh"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "core-config",
  "hex",
+ "hmac",
  "rand 0.10.4",
  "regex",
  "russh",
@@ -743,24 +747,29 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "core-transfer"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "core-ssh",
  "dirs 6.0.0",
  "russh-sftp",
+ "rustix",
+ "same-file",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5818,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "win-native"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "png",
  "serde",

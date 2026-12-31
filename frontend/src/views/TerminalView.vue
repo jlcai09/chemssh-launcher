@@ -586,7 +586,7 @@
               </div>
               <div class="terminal-settings-row">
                 <span class="terminal-settings-label">{{ t('terminal.fontFamily') }}</span>
-                <el-select v-model="displaySettings.fontFamily" size="small" class="terminal-scrollback-select" @change="applyDisplayAndPersist">
+                <el-select v-model="displaySettings.fontFamily" size="small" class="terminal-scrollback-select" @change="applyFontFamily">
                   <el-option
                     v-for="opt in TERMINAL_FONT_OPTIONS"
                     :key="opt.value"
@@ -608,7 +608,7 @@
               </div>
               <div class="terminal-settings-row">
                 <span class="terminal-settings-label">{{ t('terminal.copyOnSelect') }}</span>
-                <el-switch v-model="displaySettings.copyOnSelect" size="small" @change="applyDisplayAndPersist" />
+                <el-switch v-model="displaySettings.copyOnSelect" size="small" @change="persistCopyOnSelect" />
               </div>
               <div class="terminal-settings-hint">{{ t('terminal.searchShortcutHint') }}</div>
               <div class="terminal-settings-hint">{{ t('terminal.zoomHint') }}</div>
@@ -780,11 +780,14 @@ import { api, APIError, formatBytes, joinPath, parentPath, postJSON, withLaunche
 import { appEvents } from '../appEvents'
 import { trimPathInput } from '../pathInput'
 import { confirmHostKey, hostKeyFromError } from '../hostKey'
+import { acknowledgeFrameDisposal } from '../frameDisposal'
 import {
+  authorizeUploadOverwrite,
   collectDropUploadEntries,
   filesToUploadEntries,
   hasFileDrag,
   normalizeUploadEntries,
+  snapshotUploadFileConflicts,
   type UploadEntry
 } from '../uploadEntries'
 import { t } from '../i18n'
@@ -903,7 +906,9 @@ interface TerminalRuntime {
   sftpSessionID: string
   sftpProfileID: string
   sftpReleasePending: boolean
-  sftpConnectPromise: Promise<string> | null
+  sftpGeneration: number
+  shellGeneration: number
+  sftpConnectPromise: { profileID: string; shellID: string; promise: Promise<string> } | null
   // Remote paths opened for local editing; the backend keeps watching them and
   // uploading edits, so this session must outlive a collapsed sidebar panel.
   sftpSyncedFiles: Set<string>
@@ -1036,8 +1041,35 @@ const hosts = new Map<string, HTMLElement>()
 let lastProfileID = localStorage.getItem(TERMINAL_PROFILE_KEY) || ''
 let resizeObserver: ResizeObserver | null = null
 let settingsSaveTimer: number | null = null
+interface DisplaySettingsPatch {
+  terminal_font_size?: number
+  terminal_scrollback?: number
+  terminal_font_family?: string
+  terminal_copy_on_select?: boolean
+}
+let pendingDisplaySettings: DisplaySettingsPatch = {}
+let displaySettingsSave: Promise<void> = Promise.resolve()
 let tabSeq = 0
 let viewDisposed = false
+const pendingTerminalWork = new Set<Promise<unknown>>()
+let frameCleanup: Promise<void> | null = null
+
+function trackTerminalOpening<T>(promise: Promise<T>): Promise<T> {
+  pendingTerminalWork.add(promise)
+  void promise.then(() => pendingTerminalWork.delete(promise), () => pendingTerminalWork.delete(promise))
+  return promise
+}
+
+function closeTerminalFrame() {
+  if (frameCleanup) return frameCleanup
+  persistTerminalTabs()
+  viewDisposed = true
+  frameCleanup = (async () => {
+    await Promise.all([...tabs.value].map(tab => shutdownTab(tab)))
+    await Promise.allSettled([...pendingTerminalWork])
+  })()
+  return frameCleanup
+}
 // Own cursor into the backend's edited-file upload log; each page polls the
 // same global log with its own sequence, so the SFTP page is unaffected.
 let lastOpenSyncSeq = 0
@@ -1808,22 +1840,36 @@ function handleSftpMenuScroll(event: Event) {
   closeSftpContextMenu()
 }
 
+const sftpPickerTargets = new WeakMap<HTMLInputElement, { tab: TerminalTab; shellID: string; dir: string | null }>()
+
 function triggerSftpUpload(kind: 'files' | 'folder') {
   closeSftpContextMenu()
-  if (kind === 'folder') sftpFolderInput.value?.click()
-  else sftpFileInput.value?.click()
+  const tab = activeTab.value
+  const shellID = runtimeFor(tab)?.sessionID
+  const input = kind === 'folder' ? sftpFolderInput.value : sftpFileInput.value
+  if (!tab?.sftp.open || tab.status !== 'connected' || !shellID || !input) return
+  const dir = tab.sftp.loadedPath || tab.sftp.path || null
+  sftpPickerTargets.set(input, { tab, shellID, dir })
+  input.click()
 }
 
-async function handleSftpUploadInput(kind: 'files' | 'folder', event: Event) {
+async function handleSftpUploadInput(_kind: 'files' | 'folder', event: Event) {
   const input = event.target as HTMLInputElement | null
-  const files = Array.from(input?.files || [])
-  if (input) input.value = ''
-  if (files.length === 0) return
-  const tab = activeTab.value
-  if (!tab?.sftp.open || tab.status !== 'connected') return
-  const dir = tab.sftp.loadedPath || tab.sftp.path || null
+  if (!input) return
+  const files = Array.from(input.files || [])
+  const target = sftpPickerTargets.get(input)
+  sftpPickerTargets.delete(input)
+  input.value = ''
+  if (!files.length || !target) return
+  const { tab, shellID, dir } = target
+  if (tab.status !== 'connected' || runtimeFor(tab)?.sessionID !== shellID) {
+    ElMessage.warning(t('terminal.connectFirst'))
+    return
+  }
   await uploadEntriesToDir(tab, filesToUploadEntries(files), dir)
-  if (tab.sftp.open) void loadSftpPanel(tab, tab.sftp.loadedPath || tab.sftp.path || '.')
+  if (tab.sftp.open && runtimeFor(tab)?.sessionID === shellID) {
+    void loadSftpPanel(tab, tab.sftp.loadedPath || tab.sftp.path || '.')
+  }
 }
 
 async function downloadSftpSelection() {
@@ -2005,7 +2051,7 @@ const SIDEBAR_DRAG_THRESHOLD = 4
 const SIDEBAR_LONG_PRESS_MS = 430
 
 function normalizeRemoteComparablePath(path: string): string {
-  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '')
+  const normalized = path.replace(/\/+$/, '')
   return normalized || '/'
 }
 
@@ -2603,8 +2649,12 @@ async function handleSftpDrop(event: DragEvent) {
     return
   }
   const dir = tab.sftp.loadedPath || tab.sftp.path || null
+  const shellID = runtimeFor(tab)?.sessionID
   try {
     const entries = await collectDropUploadEntries(event)
+    if (!shellID || runtimeFor(tab)?.sessionID !== shellID || tab.status !== 'connected') {
+      throw new Error(t('terminal.connectFirst'))
+    }
     await uploadEntriesToDir(tab, entries, dir)
     if (dir) void loadSftpPanel(tab, dir)
   } catch (error) {
@@ -2708,9 +2758,13 @@ async function connectProfile(profileID: string) {
 // The launcher reuses an already-open terminal page, whose mount hook never runs
 // again, so it asks for the session over a message instead.
 function handleHostMessage(event: MessageEvent) {
-  if (window.parent === window || event.source !== window.parent) return
+  if (window.parent === window || event.source !== window.parent || event.origin !== window.location.origin) return
   const data = event.data || {}
-  if (data.type !== 'chemssh-launcher:terminal-connect') return
+  if (data.type === 'chemssh-shell:dispose-tab' && event.ports[0]) {
+    acknowledgeFrameDisposal(event.ports[0], closeTerminalFrame)
+    return
+  }
+  if (viewDisposed || data.type !== 'chemssh-launcher:terminal-connect') return
   void connectProfile(String(data.profile || ''))
 }
 
@@ -2721,7 +2775,7 @@ async function openProfileSession(profile: Profile) {
   // ignored. Only a blank, never-connected tab is filled in so the initial
   // placeholder does not linger next to a new session.
   const current = activeTab.value
-  if (current && current.status === 'idle') {
+  if (current && current.status === 'idle' && !current.wasConnected && !runtimeFor(current)?.sessionID) {
     current.profileID = profile.id
     lastProfileID = profile.id
     persistProfile(profile.id)
@@ -3094,23 +3148,25 @@ async function loadDisplaySettings() {
   }
 }
 
-function persistDisplaySettings() {
+function flushDisplaySettings() {
   if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer)
-  settingsSaveTimer = window.setTimeout(() => {
-    settingsSaveTimer = null
-    void api<Record<string, unknown>>('/api/ui-settings')
-      .catch(() => ({}))
-      .then(currentSettings =>
-        postJSON('/api/ui-settings', {
-          ...currentSettings,
-          terminal_font_size: displaySettings.fontSize,
-          terminal_scrollback: displaySettings.scrollback,
-          terminal_font_family: displaySettings.fontFamily,
-          terminal_copy_on_select: displaySettings.copyOnSelect,
-        })
-      )
-      .catch(() => ElMessage.error(t('terminal.settingsSaveFailed')))
-  }, 300)
+  settingsSaveTimer = null
+  const patch = pendingDisplaySettings
+  pendingDisplaySettings = {}
+  if (Object.keys(patch).length === 0) return
+  // Serialize this window's changes; PATCH only the touched fields so other
+  // windows can edit independent options without losing either update.
+  displaySettingsSave = displaySettingsSave.then(async () => {
+    await api('/api/ui-settings', { method: 'PATCH', body: JSON.stringify(patch) })
+  }).catch(() => {
+    if (!viewDisposed) ElMessage.error(t('terminal.settingsSaveFailed'))
+  })
+}
+
+function persistDisplaySettings(patch: DisplaySettingsPatch) {
+  Object.assign(pendingDisplaySettings, patch)
+  if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer)
+  settingsSaveTimer = window.setTimeout(flushDisplaySettings, 300)
 }
 
 function applyDisplaySettings() {
@@ -3125,16 +3181,20 @@ function applyDisplaySettings() {
   if (searchVisible.value) runSearch(false)
 }
 
-function applyDisplayAndPersist() {
+function applyFontFamily() {
   applyDisplaySettings()
-  persistDisplaySettings()
+  persistDisplaySettings({ terminal_font_family: displaySettings.fontFamily })
+}
+
+function persistCopyOnSelect() {
+  persistDisplaySettings({ terminal_copy_on_select: displaySettings.copyOnSelect })
 }
 
 function resetFontSize() {
   if (displaySettings.fontSize === 13) return
   displaySettings.fontSize = 13
   applyDisplaySettings()
-  persistDisplaySettings()
+  persistDisplaySettings({ terminal_font_size: displaySettings.fontSize })
 }
 
 function closeTermContextMenu() {
@@ -3228,12 +3288,12 @@ function adjustFontSize(delta: number) {
   if (next === displaySettings.fontSize) return
   displaySettings.fontSize = next
   applyDisplaySettings()
-  persistDisplaySettings()
+  persistDisplaySettings({ terminal_font_size: displaySettings.fontSize })
 }
 
 function applyScrollback() {
   applyDisplaySettings()
-  persistDisplaySettings()
+  persistDisplaySettings({ terminal_scrollback: displaySettings.scrollback })
 }
 
 function openSearch() {
@@ -3516,6 +3576,7 @@ async function ensureRuntime(tab: TerminalTab) {
   const existing = runtimeFor(tab)
   if (existing) return existing
   await nextTick()
+  if (viewDisposed) return null
   const host = hosts.get(tab.id)
   if (!host) return null
   const themeBg = resolveTerminalThemeBackground(host)
@@ -3563,6 +3624,8 @@ async function ensureRuntime(tab: TerminalTab) {
     sftpSessionID: '',
     sftpProfileID: '',
     sftpReleasePending: false,
+    sftpGeneration: 0,
+    shellGeneration: 0,
     sftpConnectPromise: null,
     sftpSyncedFiles: new Set<string>(),
     pendingCd: '',
@@ -3799,7 +3862,7 @@ async function shutdownTab(tab: TerminalTab) {
   const sftpID = runtime.sftpSessionID
   runtime.sftpSessionID = ''
   runtime.sftpProfileID = ''
-  if (sftpID) disconnectSftpWhenDownloadsFinish(sftpID)
+  if (sftpID) void disconnectSftpWhenDownloadsFinish(sftpID)
   runtime.disposed = true
   if (runtime.resizeTimer !== null) window.clearTimeout(runtime.resizeTimer)
   try {
@@ -4003,7 +4066,7 @@ function openMenuProfileInSftp() {
   if (profile) openProfileInSftp(profile)
 }
 
-async function openShell(tab: TerminalTab) {
+async function openShell(tab: TerminalTab, isCurrent: () => boolean) {
   const size = terminalSize(tab)
   const payload = { profile_id: tab.profileID, cols: size.cols, rows: size.rows }
   let opened: ShellOpenResponse
@@ -4011,8 +4074,9 @@ async function openShell(tab: TerminalTab) {
     opened = await postJSON<ShellOpenResponse>('/api/session/shell/open', payload)
   } catch (error) {
     const hostKey = hostKeyFromError(error)
-    if (!hostKey) throw error
+    if (!hostKey || !isCurrent()) throw error
     const trust = await confirmHostKey(hostKey)
+    if (!isCurrent()) throw new Error(t('terminal.connectFirst'))
     opened = await postJSON<ShellOpenResponse>('/api/session/shell/open', { ...payload, ...trust })
   }
   return { id: opened.id, proxyError: opened.proxy_error || '', x11Enabled: opened.x11_enabled === true, x11Error: opened.x11_error || '', ...size }
@@ -4020,54 +4084,62 @@ async function openShell(tab: TerminalTab) {
 
 async function connectSftp(tab: TerminalTab) {
   const runtime = runtimeFor(tab)
-  if (!runtime) throw new Error('terminal tab closed')
-  if (runtime.sftpSessionID && runtime.sftpProfileID === tab.profileID) return runtime.sftpSessionID
-  // The sidebar browser and the transfer helpers share one channel; coalescing
-  // concurrent dials keeps a burst of clicks from opening a second session.
-  if (runtime.sftpConnectPromise) return runtime.sftpConnectPromise
+  const shellID = runtime?.sessionID
+  const profileID = tab.profileID
+  if (viewDisposed || !runtime || !shellID || tab.status !== 'connected') {
+    throw new Error(t('terminal.connectFirst'))
+  }
+  if (runtime.sftpSessionID && runtime.sftpProfileID === profileID) return runtime.sftpSessionID
+  const current = runtime.sftpConnectPromise
+  if (current?.profileID === profileID && current.shellID === shellID) return current.promise
+  // Invalidate all previous dials before yielding; an obsolete, successful
+  // response must close the channel rather than associate it with this tab.
+  void disconnectSftp(tab)
+  const generation = runtime.sftpGeneration
+  const isCurrent = () => !viewDisposed && runtimeFor(tab) === runtime &&
+    tab.profileID === profileID && runtime.sessionID === shellID &&
+    runtime.sftpGeneration === generation && tab.status === 'connected'
   const pending = (async () => {
-    await disconnectSftp(tab)
-    const payload = { id: tab.profileID }
+    const payload = { id: profileID, terminal_session_id: shellID }
     let session: { id: string }
     try {
       session = await postJSON<{ id: string }>('/api/sftp/connect', payload)
     } catch (error) {
       const hostKey = hostKeyFromError(error)
-      if (!hostKey) throw error
+      if (!hostKey || !isCurrent()) throw error
       const trust = await confirmHostKey(hostKey)
+      if (!isCurrent()) throw new Error(t('terminal.connectFirst'))
       session = await postJSON<{ id: string }>('/api/sftp/connect', { ...payload, ...trust })
     }
-    if (runtime.disposed) {
-      // The tab closed while the channel was dialing; never orphan the session.
+    if (!isCurrent()) {
       await postJSON('/api/sftp/disconnect', { session: session.id }).catch(() => undefined)
-      throw new Error('terminal tab closed')
+      throw new Error(t('terminal.connectFirst'))
     }
     runtime.sftpSessionID = session.id
-    runtime.sftpProfileID = tab.profileID
+    runtime.sftpProfileID = profileID
     runtime.sftpReleasePending = false
-    return runtime.sftpSessionID
+    return session.id
   })()
-  runtime.sftpConnectPromise = pending
-  try {
-    return await pending
-  } finally {
-    if (runtime.sftpConnectPromise === pending) runtime.sftpConnectPromise = null
-  }
+  runtime.sftpConnectPromise = { profileID, shellID, promise: pending }
+  return trackTerminalOpening(pending).finally(() => {
+    if (runtime.sftpConnectPromise?.promise === pending) runtime.sftpConnectPromise = null
+  })
 }
 
-async function disconnectSftp(tab: TerminalTab) {
+function disconnectSftp(tab: TerminalTab): Promise<unknown> {
   const runtime = runtimeFor(tab)
-  if (!runtime) return
+  if (!runtime) return Promise.resolve()
   const id = runtime.sftpSessionID
+  runtime.sftpGeneration += 1
+  runtime.sftpConnectPromise = null
   runtime.sftpSessionID = ''
   runtime.sftpProfileID = ''
   runtime.sftpSyncedFiles.clear()
-  if (!id) return
-  disconnectSftpWhenDownloadsFinish(id)
+  return id ? disconnectSftpWhenDownloadsFinish(id) : Promise.resolve()
 }
 
 function disconnectSftpWhenDownloadsFinish(id: string) {
-  void nativeDownloads.waitForSession(id).then(() => postJSON('/api/sftp/disconnect', { session: id })).catch(() => undefined)
+  return trackTerminalOpening(nativeDownloads.waitForSession(id).then(() => postJSON('/api/sftp/disconnect', { session: id })).catch(() => undefined))
 }
 
 function releaseSftpIfIdle(tab: TerminalTab) {
@@ -4130,20 +4202,17 @@ async function resolveUploadDir(tab: TerminalTab, target?: string | null) {
 }
 
 async function resolveUploadConflicts(sessionID: string, targetDir: string, entries: UploadEntry[]) {
-  let existing = new Set<string>()
-  try {
-    const listing = await api<{ entries: { name: string }[] }>(
-      `/api/sftp/list?session=${encodeURIComponent(sessionID)}&path=${encodeURIComponent(targetDir)}`
-    )
-    existing = new Set(listing.entries.map(entry => entry.name))
-  } catch {
-    // A missing destination is created by the upload itself.
-    return entries
-  }
-  const roots = [...new Set(entries.map(entry => entry.relativePath.split('/')[0] || entry.relativePath))]
-  const conflicts = roots.filter(name => existing.has(name))
-  if (!conflicts.length) return entries
-  const names = conflicts.slice(0, 5).join(', ') + (conflicts.length > 5 ? ' …' : '')
+  // An unreadable destination is not proof of absence. Fail closed rather
+  // than sending uploads without checking whether the files exist.
+  const list = (path: string) => api<{ entries: FileEntry[] }>(
+    `/api/sftp/list?session=${encodeURIComponent(sessionID)}&path=${encodeURIComponent(path)}`
+  )
+  const rootEntries = (await list(targetDir)).entries
+  const existing = await snapshotUploadFileConflicts(entries.map(entry => entry.relativePath), rootEntries,
+    async path => (await list(joinPath(targetDir, path, 'remote'))).entries)
+  if (!existing.size) return entries.map(entry => ({ entry, overwrite: false }))
+  const conflicts = [...existing]
+  const names = conflicts.slice(0, 5).join(', ') + (conflicts.length > 5 ? ` … (${conflicts.length})` : '')
   try {
     await ElMessageBox.confirm(
       t('terminal.overwriteBody', { dir: targetDir, names }),
@@ -4155,12 +4224,12 @@ async function resolveUploadConflicts(sessionID: string, targetDir: string, entr
         distinguishCancelAndClose: true
       }
     )
-    return entries
+    return entries.map(entry => ({ entry, overwrite: existing.has(entry.relativePath) }))
   } catch (action) {
     if (action !== 'cancel') throw action
-    const kept = entries.filter(entry => !conflicts.includes(entry.relativePath.split('/')[0] || entry.relativePath))
+    const kept = entries.filter(entry => !existing.has(entry.relativePath))
     if (!kept.length) ElMessage.info(t('terminal.uploadSkippedAll'))
-    return kept
+    return kept.map(entry => ({ entry, overwrite: false }))
   }
 }
 
@@ -4177,6 +4246,10 @@ async function uploadEntriesToDir(tab: TerminalTab, entries: UploadEntry[], targ
   runtime.sftpReleasePending = false
   try {
     const normalized = normalizeUploadEntries(entries)
+    if (normalized.collisions.length > 0) {
+      ElMessage.error(t('sftp.uploadPathCollision', { name: normalized.collisions[0] }))
+      return
+    }
     if (normalized.invalidCount > 0) {
       ElMessage.warning(t('terminal.unsafePathsSkipped', { count: normalized.invalidCount }))
     }
@@ -4195,14 +4268,18 @@ async function uploadEntriesToDir(tab: TerminalTab, entries: UploadEntry[], targ
       throw new Error(t('terminal.connectFirst'))
     }
     ElMessage.info(t('terminal.uploadStarted', { count: accepted.length, dir: targetDir }))
-    const totalBytes = accepted.reduce((sum, entry) => sum + entry.file.size, 0) || 1
+    const totalBytes = accepted.reduce((sum, { entry }) => sum + entry.file.size, 0) || 1
     let sentBytes = 0
     let uploadedCount = 0
-    for (const entry of accepted) {
+    for (const { entry, overwrite } of accepted) {
+      if (runtimeFor(tab) !== runtime || runtime.sessionID !== shellID || runtime.sftpSessionID !== sessionID) {
+        throw new Error(t('terminal.connectFirst'))
+      }
       const form = new FormData()
       form.append('session', sessionID)
       form.append('path', targetDir)
       form.append('relative_path', entry.relativePath)
+      if (overwrite) authorizeUploadOverwrite(form, joinPath(targetDir, entry.relativePath, 'remote'))
       form.append('file', entry.file)
       const entryStart = sentBytes
       await uploadForm(form, loaded => {
@@ -4328,7 +4405,9 @@ async function pickAndUploadManually() {
     ElMessage.info(t('terminal.uploadBusy'))
     return
   }
+  const shellID = runtimeFor(tab)?.sessionID
   const files = await pickTransferFiles()
+  if (!shellID || tab.status !== 'connected' || runtimeFor(tab)?.sessionID !== shellID) return
   if (!files.length) {
     ElMessage.info(t('terminal.transferCancelled'))
     return
@@ -4341,7 +4420,9 @@ async function pickAndUploadFromShell(tab: TerminalTab, cwd: string) {
     ElMessage.info(t('terminal.uploadBusy'))
     return
   }
+  const shellID = runtimeFor(tab)?.sessionID
   const files = await pickTransferFiles()
+  if (!shellID || tab.status !== 'connected' || runtimeFor(tab)?.sessionID !== shellID) return
   if (!files.length) {
     ElMessage.info(t('terminal.transferCancelled'))
     return
@@ -4490,13 +4571,18 @@ async function handleFileDrop(event: DragEvent) {
 }
 
 async function connect(tab: TerminalTab, cdPath = '', options: { resume?: boolean } = {}) {
-  if (tab.status === 'connecting' || tab.status === 'connected') return
+  const canDial = () => !viewDisposed && tab.status !== 'connecting' && tab.status !== 'connected'
+  if (!canDial()) return
   if (!tab.profileID) {
     ElMessage.warning(t('terminal.selectProfile'))
     return
   }
   const runtime = await ensureRuntime(tab)
-  if (!runtime) return
+  if (!runtime || !canDial()) return
+  const generation = ++runtime.shellGeneration
+  const profileID = tab.profileID
+  const isCurrent = () => !viewDisposed && runtimeFor(tab) === runtime &&
+    runtime.shellGeneration === generation && tab.profileID === profileID && tab.status === 'connecting'
   const profile = profiles.value.find(item => item.id === tab.profileID)
   const label = profile?.name || profile?.ssh_host || ''
   const resume = options.resume === true
@@ -4518,8 +4604,14 @@ async function connect(tab: TerminalTab, cdPath = '', options: { resume?: boolea
   await nextTick()
   fitTerminal(tab)
   try {
-    const opened = await openShell(tab)
-    if (!runtimeFor(tab)) {
+    if (!isCurrent()) return
+    const opened = await trackTerminalOpening(openShell(tab, isCurrent).then(async result => {
+      if (isCurrent()) return result
+      await postJSON('/api/session/shell/close', { id: result.id }).catch(() => undefined)
+      return null
+    }))
+    if (!opened) return
+    if (!isCurrent()) {
       await postJSON('/api/session/shell/close', { id: opened.id }).catch(() => undefined)
       return
     }
@@ -4543,7 +4635,7 @@ async function connect(tab: TerminalTab, cdPath = '', options: { resume?: boolea
     if (tab.sftp.open) void loadSftpPanel(tab, tab.cwd || tab.sftp.path || '.')
     runtime.term.focus()
   } catch (error) {
-    if (!runtimeFor(tab)) return
+    if (!isCurrent()) return
     if (error === 'cancel' || error === 'close') {
       tab.status = 'idle'
       writeNotice(tab, t('terminal.hostKeyCancelled'))
@@ -4565,7 +4657,7 @@ function handleSessionEnded(tab: TerminalTab, id: string, autoReconnectOnWake: b
   resetStreamState(tab)
   resetSftpPanelData(tab)
   writeNotice(tab, t('terminal.sessionEnded'))
-  releaseSftpIfIdle(tab)
+  void disconnectSftp(tab)
   if (autoReconnectOnWake && tab.wasConnected && navigator.onLine !== false) {
     window.setTimeout(() => {
       if (!viewDisposed && !runtime.disposed && tab.status === 'idle') {
@@ -4612,6 +4704,8 @@ async function disconnect(tab: TerminalTab, quiet: boolean) {
   const runtime = runtimeFor(tab)
   if (!runtime) return
   const id = runtime.sessionID
+  runtime.shellGeneration += 1
+  const sftpClose = disconnectSftp(tab)
   runtime.sessionID = ''
   runtime.pendingCd = ''
   tab.status = 'idle'
@@ -4630,7 +4724,9 @@ async function disconnect(tab: TerminalTab, quiet: boolean) {
   if (id) {
     await postJSON('/api/session/shell/close', { id }).catch(() => undefined)
   }
-  releaseSftpIfIdle(tab)
+  // Keep native downloads running on normal disconnect; iframe shutdown
+  // separately waits for the recorded cleanup.
+  void sftpClose
   if (!quiet) writeNotice(tab, t('terminal.disconnected'))
 }
 
@@ -4789,6 +4885,7 @@ function handleNetworkOnline() {
 }
 
 onMounted(async () => {
+  window.addEventListener('message', handleHostMessage)
   const params = new URLSearchParams(window.location.search)
   const initialProfile = params.get('profile') || ''
   if (initialProfile) {
@@ -4797,7 +4894,9 @@ onMounted(async () => {
   }
   await loadDisplaySettings()
   await loadProfiles()
+  if (viewDisposed) return
   const restored = await restoreTerminalTabs()
+  if (viewDisposed) return
   if (!restored) {
     await createTab(initialProfile || lastProfileID || remoteProfiles.value[0]?.id || '')
   }
@@ -4819,7 +4918,6 @@ onMounted(async () => {
   window.addEventListener('scroll', handleSftpMenuScroll, true)
   window.addEventListener('blur', closeSftpContextMenu)
   window.addEventListener('keydown', handleTerminalShortcut, true)
-  window.addEventListener('message', handleHostMessage)
   if (window.parent && window.parent !== window) {
     window.parent.postMessage({ type: 'chemssh-terminal:ready' }, window.location.origin)
   }
@@ -4881,8 +4979,7 @@ onBeforeUnmount(() => {
   }
   resizeObserver?.disconnect()
   resizeObserver = null
-  if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer)
-  settingsSaveTimer = null
+  flushDisplaySettings()
   document.removeEventListener('click', handleTabMenuDismiss)
   window.removeEventListener('keydown', handleTabMenuKeydown)
   window.removeEventListener('scroll', handleTabMenuDismiss, true)

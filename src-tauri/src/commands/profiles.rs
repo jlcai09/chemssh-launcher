@@ -55,84 +55,119 @@ pub(crate) fn save_profile_impl(
     profile.local_proxy = profile.local_proxy.normalized();
     profile.x11 = profile.x11.normalized();
 
-    // Preserve existing secret flags when updating an existing profile.
-    if !profile.id.is_empty() {
-        if let Ok(existing) = state.profiles.get(&profile.id) {
-            profile.has_password = existing.has_password;
-            profile.has_private_key_passphrase = existing.has_private_key_passphrase;
-            profile.has_security_token = existing.has_security_token;
-        }
+    let existing = (!profile.id.is_empty())
+        .then(|| state.profiles.get(&profile.id).ok())
+        .flatten()
+        .filter(|old| old.id == profile.id);
+    let is_new = existing.is_none();
+    let unchanged_ssh = existing.as_ref().is_some_and(|old| {
+        old.effective_kind() == profile.effective_kind()
+            && old.ssh_host.eq_ignore_ascii_case(&profile.ssh_host)
+            && old.ssh_port == profile.ssh_port
+            && old.ssh_user == profile.ssh_user
+            && old.auth_method == profile.auth_method
+    });
+    let unchanged_security_target = existing.as_ref().is_some_and(|old| {
+        old.effective_kind() == profile.effective_kind()
+            && if profile.is_local() {
+                old.local_host.eq_ignore_ascii_case(&profile.local_host)
+                    && old.local_port == profile.local_port
+            } else {
+                unchanged_ssh && old.remote_host.eq_ignore_ascii_case(&profile.remote_host)
+                    && old.remote_port == profile.remote_port
+            }
+    });
+    profile.has_password = existing.as_ref().is_some_and(|old| unchanged_ssh && old.has_password);
+    profile.has_private_key_passphrase = existing.as_ref().is_some_and(|old| {
+        unchanged_ssh && old.private_key_path == profile.private_key_path && old.has_private_key_passphrase
+    });
+    profile.has_security_token = existing.as_ref().is_some_and(|old| {
+        unchanged_security_target && old.has_security_token
+    });
+    if is_new {
+        profile.id = core_config::new_id();
     }
-
     profile.validate().map_err(|e| e.to_string())?;
     let warnings = profile.warnings();
 
-    // Persist once so a newly created profile receives a stable ID before storing secrets.
-    let mut saved = state.profiles.save(profile).map_err(|e| e.to_string())?;
+    // New profiles become visible only after all requested credential writes
+    // succeed. Edits changing endpoints first persist disabled old flags so
+    // the old secret can never be sent to the replacement endpoint.
+    let mut saved = if is_new {
+        profile
+    } else {
+        state.profiles.save(profile).map_err(|e| e.to_string())?
+    };
     let id = saved.id.clone();
 
-    let mut flags_changed = false;
+    let result = (|| {
+        let mut flags_changed = false;
 
-    if req.clear_password {
-        state
-            .secrets
-            .delete(&id, KEY_PASSWORD)
-            .map_err(|e| e.to_string())?;
-        saved.has_password = false;
-        flags_changed = true;
-    } else if let Some(pw) = req.password.as_deref().filter(|s| !s.is_empty()) {
-        state
-            .secrets
-            .set(&id, KEY_PASSWORD, pw)
-            .map_err(|e| e.to_string())?;
-        saved.has_password = true;
-        flags_changed = true;
+        if req.clear_password {
+            state
+                .secrets
+                .delete(&id, KEY_PASSWORD)
+                .map_err(|e| e.to_string())?;
+            saved.has_password = false;
+            flags_changed = true;
+        } else if let Some(pw) = req.password.as_deref().filter(|s| !s.is_empty()) {
+            state
+                .secrets
+                .set(&id, KEY_PASSWORD, pw)
+                .map_err(|e| e.to_string())?;
+            saved.has_password = true;
+            flags_changed = true;
+        }
+
+        if req.clear_private_key_passphrase {
+            state
+                .secrets
+                .delete(&id, KEY_PRIVATE_PASSPHRASE)
+                .map_err(|e| e.to_string())?;
+            saved.has_private_key_passphrase = false;
+            flags_changed = true;
+        } else if let Some(pp) = req
+            .private_key_passphrase
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .secrets
+                .set(&id, KEY_PRIVATE_PASSPHRASE, pp)
+                .map_err(|e| e.to_string())?;
+            saved.has_private_key_passphrase = true;
+            flags_changed = true;
+        }
+
+        if req.clear_security_token {
+            state
+                .secrets
+                .delete(&id, KEY_SECURITY_TOKEN)
+                .map_err(|e| e.to_string())?;
+            saved.has_security_token = false;
+            flags_changed = true;
+        } else if let Some(tok) = req.security_token.as_deref().filter(|s| !s.is_empty()) {
+            state
+                .secrets
+                .set(&id, KEY_SECURITY_TOKEN, tok)
+                .map_err(|e| e.to_string())?;
+            saved.has_security_token = true;
+            flags_changed = true;
+        }
+
+        if flags_changed || is_new {
+            saved = state.profiles.save(saved).map_err(|e| e.to_string())?;
+        }
+
+        Ok::<_, String>(SaveProfileResponse {
+            profile: saved,
+            warnings,
+        })
+    })();
+    if is_new && result.is_err() {
+        let _ = state.secrets.delete_profile_secrets(&id);
     }
-
-    if req.clear_private_key_passphrase {
-        state
-            .secrets
-            .delete(&id, KEY_PRIVATE_PASSPHRASE)
-            .map_err(|e| e.to_string())?;
-        saved.has_private_key_passphrase = false;
-        flags_changed = true;
-    } else if let Some(pp) = req
-        .private_key_passphrase
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        state
-            .secrets
-            .set(&id, KEY_PRIVATE_PASSPHRASE, pp)
-            .map_err(|e| e.to_string())?;
-        saved.has_private_key_passphrase = true;
-        flags_changed = true;
-    }
-
-    if req.clear_security_token {
-        state
-            .secrets
-            .delete(&id, KEY_SECURITY_TOKEN)
-            .map_err(|e| e.to_string())?;
-        saved.has_security_token = false;
-        flags_changed = true;
-    } else if let Some(tok) = req.security_token.as_deref().filter(|s| !s.is_empty()) {
-        state
-            .secrets
-            .set(&id, KEY_SECURITY_TOKEN, tok)
-            .map_err(|e| e.to_string())?;
-        saved.has_security_token = true;
-        flags_changed = true;
-    }
-
-    if flags_changed {
-        saved = state.profiles.save(saved).map_err(|e| e.to_string())?;
-    }
-
-    Ok(SaveProfileResponse {
-        profile: saved,
-        warnings,
-    })
+    result
 }
 
 pub(crate) fn delete_profile_impl(state: &AppState, id_or_name: &str) -> Result<(), String> {
@@ -141,12 +176,12 @@ pub(crate) fn delete_profile_impl(state: &AppState, id_or_name: &str) -> Result<
         .get(id_or_name)
         .map_err(|e| e.to_string())?;
     state
-        .profiles
-        .delete(&profile.id)
-        .map_err(|e| e.to_string())?;
-    state
         .secrets
         .delete_profile_secrets(&profile.id)
+        .map_err(|e| e.to_string())?;
+    state
+        .profiles
+        .delete(&profile.id)
         .map_err(|e| e.to_string())
 }
 
@@ -174,15 +209,35 @@ pub async fn save_profile(
     state: State<'_, AppState>,
     request: SaveProfileRequest,
 ) -> Result<SaveProfileResponse, String> {
+    // Existing IDs are also the launcher connection gates. Hold this gate
+    // across the complete endpoint/credential change, including vault writes.
+    let edit_gate = if request.profile.id.is_empty() {
+        None
+    } else {
+        Some(state.sessions.lock_for_profile_connection(&request.profile.id).await?)
+    };
     let app_state = state.inner().clone();
-    tokio::task::spawn_blocking(move || save_profile_impl(&app_state, request))
+    tokio::task::spawn_blocking(move || {
+        let _edit_gate = edit_gate;
+        save_profile_impl(&app_state, request)
+    })
         .await
         .map_err(|e| format!("save profile task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_profile(state: State<'_, AppState>, id_or_name: String) -> Result<(), String> {
-    delete_profile_impl(&state, &id_or_name)
+pub async fn delete_profile(state: State<'_, AppState>, id_or_name: String) -> Result<(), String> {
+    let profile = state.profiles.get(&id_or_name).map_err(|err| err.to_string())?;
+    let teardown_gate = super::sessions::prepare_profile_removal(&state, &profile.id).await?;
+    state.terminals.close_profile(&profile.id).await;
+    state.sftp.disconnect_profile(&profile.id).await;
+    let app_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = teardown_gate;
+        delete_profile_impl(&app_state, &profile.id)
+    })
+    .await
+    .map_err(|err| format!("delete profile task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -225,7 +280,7 @@ pub(crate) fn duplicate_profile_impl(
 
     let (has_password, has_passphrase) = if source.is_local() {
         (false, false)
-    } else if source.auth_method == AUTH_PASSWORD {
+    } else if source.auth_method == AUTH_PASSWORD && source.has_password {
         match copy_secret(KEY_PASSWORD) {
             Ok(copied) => (copied, false),
             Err(err) => {
@@ -233,7 +288,7 @@ pub(crate) fn duplicate_profile_impl(
                 return Err(err);
             }
         }
-    } else if source.auth_method == AUTH_PRIVATE_KEY {
+    } else if source.auth_method == AUTH_PRIVATE_KEY && source.has_private_key_passphrase {
         match copy_secret(KEY_PRIVATE_PASSPHRASE) {
             Ok(copied) => (false, copied),
             Err(err) => {
@@ -245,7 +300,11 @@ pub(crate) fn duplicate_profile_impl(
         (false, false)
     };
 
-    let has_token = match copy_secret(KEY_SECURITY_TOKEN) {
+    let has_token = match if source.has_security_token {
+        copy_secret(KEY_SECURITY_TOKEN)
+    } else {
+        Ok(false)
+    } {
         Ok(copied) => copied,
         Err(err) => {
             rollback(&dup.id);
@@ -268,12 +327,18 @@ pub(crate) fn duplicate_profile_impl(
 }
 
 #[tauri::command]
-pub fn duplicate_profile(
+pub async fn duplicate_profile(
     state: State<'_, AppState>,
     id_or_name: String,
     new_name: Option<String>,
 ) -> Result<Profile, String> {
-    duplicate_profile_impl(&state, &id_or_name, new_name)
+    let source = state.profiles.get(&id_or_name).map_err(|err| err.to_string())?;
+    let source_gate = state.sessions.lock_for_profile_connection(&source.id).await?;
+    let app_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _source_gate = source_gate;
+        duplicate_profile_impl(&app_state, &source.id, new_name)
+    }).await.map_err(|err| format!("duplicate profile task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -664,6 +729,24 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_profiles_endpoint_does_not_reuse_detached_credentials() {
+        let (_dir, state) = test_state();
+        let mut profile = Profile::remote_defaults();
+        profile.name = "Example".into();
+        profile.ssh_host = "example.com".into();
+        profile.ssh_user = "user".into();
+        let mut profile = save_profile_impl(&state, SaveProfileRequest {
+            profile, password: Some("password".into()), security_token: Some("token".into()),
+            ..Default::default()
+        }).unwrap().profile;
+        profile.ssh_host = "example.org".into();
+        let updated = save_profile_impl(&state, SaveProfileRequest { profile, ..Default::default() })
+            .unwrap().profile;
+        assert!(!updated.has_password);
+        assert!(!updated.has_security_token);
+    }
+
+    #[test]
     fn duplicate_profile_syncs_secret_flags_and_isolates_password_updates() {
         let (_dir, state) = test_state();
         let mut p = Profile::remote_defaults();
@@ -791,6 +874,19 @@ mod tests {
         .profile;
 
         store.fail_writes.store(true, Ordering::SeqCst);
+        let mut new_profile = Profile::remote_defaults();
+        new_profile.name = "New profile".into();
+        new_profile.ssh_host = "example.com".into();
+        new_profile.ssh_user = "user".into();
+        assert!(save_profile_impl(
+            &state,
+            SaveProfileRequest {
+                profile: new_profile,
+                password: Some("password".into()),
+                ..Default::default()
+            },
+        ).is_err());
+        assert_eq!(state.profiles.list().unwrap().len(), 1);
         let err = duplicate_profile_impl(&state, &source.id, None).unwrap_err();
         assert!(err.contains("simulated keyring failure"));
 

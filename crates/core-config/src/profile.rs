@@ -104,12 +104,7 @@ impl Profile {
     }
 
     pub fn browser_url(&self) -> String {
-        format!(
-            "http://{}:{}{}",
-            self.local_host,
-            self.local_port,
-            normalize_url_path(&self.local_url_path)
-        )
+        format!("http://{}{}", self.local_address(), normalize_url_path(&self.local_url_path))
     }
 
     pub fn health_url(&self) -> String {
@@ -121,11 +116,11 @@ impl Profile {
     }
 
     pub fn remote_address(&self) -> String {
-        format!("{}:{}", self.remote_host, self.remote_port)
+        host_port(&self.remote_host, self.remote_port)
     }
 
     pub fn local_address(&self) -> String {
-        format!("{}:{}", self.local_host, self.local_port)
+        host_port(&self.local_host, self.local_port)
     }
 
     pub fn uses_non_loopback_local_host(&self) -> bool {
@@ -259,6 +254,14 @@ impl Profile {
     }
 }
 
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn normalize_url_path(path: &str) -> String {
     if path.is_empty() {
         return "/".to_string();
@@ -267,5 +270,21 @@ fn normalize_url_path(path: &str) -> String {
         path.to_string()
     } else {
         format!("/{path}")
+    }
+}
+
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    #[test]
+    fn local_and_remote_urls_bracket_ipv6_once() {
+        let mut profile = Profile::remote_defaults();
+        profile.local_host = "::1".into();
+        profile.remote_host = "[::1]".into();
+        assert_eq!(profile.browser_url(), format!("http://[::1]:{}/", profile.local_port));
+        assert_eq!(profile.health_url(), profile.browser_url());
+        assert_eq!(profile.remote_address(), format!("[::1]:{}", profile.remote_port));
     }
 }

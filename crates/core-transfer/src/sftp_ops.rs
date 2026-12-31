@@ -280,20 +280,23 @@ pub struct RemoteStagedFile<S> {
 
 impl<S: Borrow<SftpSession>> RemoteStagedFile<S> {
     pub async fn create(sftp: S, destination: &str) -> Result<Self, TransferError> {
-        Self::create_inner(sftp, destination, DEFAULT_NEW_FILE_MODE, None, None).await
+        Self::create_inner(sftp, destination, DEFAULT_NEW_FILE_MODE, None, None, true).await
     }
 
-    pub async fn create_with_ssh(
+    /// Stage a byte or file upload with the caller's explicit replacement policy.
+    pub async fn create_for_upload(
         sftp: S,
         destination: &str,
-        connection: &SshConnection,
+        connection: Option<&SshConnection>,
+        overwrite: bool,
     ) -> Result<Self, TransferError> {
         Self::create_inner(
             sftp,
             destination,
             DEFAULT_NEW_FILE_MODE,
             None,
-            Some(connection),
+            connection,
+            overwrite,
         )
         .await
     }
@@ -310,6 +313,7 @@ impl<S: Borrow<SftpSession>> RemoteStagedFile<S> {
             DEFAULT_NEW_FILE_MODE,
             Some(expected_mode),
             Some(connection),
+            true,
         )
         .await
     }
@@ -320,6 +324,7 @@ impl<S: Borrow<SftpSession>> RemoteStagedFile<S> {
         new_mode: u32,
         expected_mode: Option<u32>,
         connection: Option<&SshConnection>,
+        overwrite: bool,
     ) -> Result<Self, TransferError> {
         let (requested_parent, name) = destination
             .rsplit_once('/')
@@ -343,6 +348,13 @@ impl<S: Borrow<SftpSession>> RemoteStagedFile<S> {
         }
         let destination = canonical_child(&parent, name);
         let target = read_target(session, &destination).await?;
+        if target.is_some() && !overwrite {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "remote destination already exists; overwrite was not approved",
+            )
+            .into());
+        }
         if expected_mode.is_some_and(|mode| {
             target.as_ref().map(|target| target.mode) != Some(mode & PERMISSION_MASK)
         }) {
@@ -986,7 +998,7 @@ pub async fn upload_file_resumable_once(
     _resume: bool,
     store: &TransferProgressStore,
 ) -> Result<(), TransferError> {
-    upload_file_once(sftp, None, local_path, remote_path, transfer_id, store).await
+    upload_file_once(sftp, None, local_path, remote_path, transfer_id, store, true).await
 }
 
 pub async fn upload_file_once(
@@ -996,6 +1008,7 @@ pub async fn upload_file_once(
     remote_path: &str,
     transfer_id: &str,
     store: &TransferProgressStore,
+    overwrite: bool,
 ) -> Result<(), TransferError> {
     let mut source = tokio::fs::File::open(local_path).await?;
     let before = source.metadata().await?;
@@ -1009,12 +1022,8 @@ pub async fn upload_file_once(
     store.begin(transfer_id, total, false)?;
     let result = async {
         store.wait_if_paused(transfer_id).await?;
-        let mut staged = match ssh {
-            Some(connection) => {
-                RemoteStagedFile::create_with_ssh(sftp, remote_path, connection).await?
-            }
-            None => RemoteStagedFile::create(sftp, remote_path).await?,
-        };
+        let mut staged =
+            RemoteStagedFile::create_for_upload(sftp, remote_path, ssh, overwrite).await?;
         let result = async {
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut count = 0;
@@ -1099,6 +1108,15 @@ pub async fn download_file_attempt(
     overwrite: bool,
 ) -> Result<(), TransferError> {
     store.wait_if_paused(transfer_id).await?;
+    if !overwrite {
+        // Avoid downloading into staging if the name is already occupied.
+        // Publication still uses no-clobber because this check is not a reservation.
+        match tokio::fs::symlink_metadata(local_path).await {
+            Ok(_) => return Err(download_destination_exists().into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
     let mut source = download_remote_wait(store, transfer_id, async {
         sftp.open(remote_path)
             .await
@@ -1181,7 +1199,20 @@ fn publish_local_download(
     } else {
         staged.persist_noclobber(local_path)
     };
-    result.map_err(|err| err.error.into())
+    result.map_err(|err| {
+        if !overwrite && err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            download_destination_exists().into()
+        } else {
+            err.error.into()
+        }
+    })
+}
+
+fn download_destination_exists() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "download destination already exists; choose a different file name and retry",
+    )
 }
 
 #[cfg(test)]
@@ -1192,15 +1223,31 @@ mod download_tests {
     fn no_clobber_keeps_file_created_after_destination_selection() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("result.txt");
-        std::fs::write(&target, b"previous").unwrap();
+        assert!(!target.exists());
         let staged = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
             .into_temp_path();
         std::fs::write(&staged, b"downloaded").unwrap();
         let staged_path = staged.to_path_buf();
-        assert!(publish_local_download(staged, &target, false).is_err());
+        std::fs::write(&target, b"previous").unwrap();
+        let err = publish_local_download(staged, &target, false).unwrap_err();
+        assert!(matches!(&err, TransferError::Io(err) if err.kind() == std::io::ErrorKind::AlreadyExists));
+        assert!(err.to_string().contains("choose a different file name"));
         assert_eq!(std::fs::read(target).unwrap(), b"previous");
         assert!(!staged_path.exists());
+    }
+
+    #[test]
+    fn explicit_overwrite_replaces_selected_download_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("result.txt");
+        std::fs::write(&target, b"previous").unwrap();
+        let staged = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(&staged, b"downloaded").unwrap();
+        publish_local_download(staged, &target, true).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"downloaded");
     }
 
     #[tokio::test]
@@ -1265,6 +1312,7 @@ pub async fn copy_remote_to_remote_once(
         dst_path,
         transfer_id,
         store,
+        true,
     )
     .await
 }
@@ -1277,6 +1325,7 @@ pub async fn copy_remote_file_once(
     dst_path: &str,
     transfer_id: &str,
     store: &TransferProgressStore,
+    overwrite: bool,
 ) -> Result<(), TransferError> {
     let mut source = src_sftp
         .open(src_path)
@@ -1295,6 +1344,7 @@ pub async fn copy_remote_file_once(
             before.permissions.unwrap_or(DEFAULT_NEW_FILE_MODE),
             None,
             dst_ssh,
+            overwrite,
         )
         .await?;
         let result = async {

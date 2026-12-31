@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { api, postJSON } from './api'
+import { api } from './api'
 
 export type Locale = 'zh' | 'en'
 export type LanguagePreference = 'system' | 'zh' | 'en'
@@ -9,7 +9,8 @@ const LOCALE_CHANNEL = 'chemssh-launcher:locale'
 const en = {
   'wait.starting': 'Starting ChemSSH…',
   'wait.failedTitle': 'ChemSSH failed to start',
-  'wait.failedUnknown': 'The session stopped before ChemSSH became ready.',
+  'wait.failedUnknown': 'The session stopped or forwarding paused before ChemSSH became ready.',
+  'shell.tabCleanupPending': 'Connections are still closing. Try again after the transfers finish.',
   'wait.retry': 'Retry',
   'wait.backToLauncher': 'Back to launcher',
   'app.backend': 'Backend',
@@ -51,6 +52,9 @@ const en = {
   'backend.openRelease': 'Open the latest GitHub release in your browser',
   'backend.openReleaseFailed': 'Could not open the release page: {error}',
   'backend.updateCheckFailed': 'Update check failed: {error}',
+  'backend.updateCheckFailedTitle': 'Update check failed',
+  'backend.updateCheckFailedPrompt': 'Failed to reach any update source (both direct and proxy failed).\nOpen GitHub Releases to download manually?\n\n{error}',
+  'backend.openReleaseNow': 'Open GitHub Releases',
   'backend.updateSettingSaved': 'Update preference saved',
   'backend.updateSettingFailed': 'Failed to save update preference',
   'updater.pill': 'Update v{version}',
@@ -230,6 +234,7 @@ const en = {
   'launcher.installerUpdate': 'Update',
   'launcher.installerRepair': 'Repair',
   'launcher.installerApply': 'Use for this server',
+  'launcher.installerRecheckTarget': 'Check the current server and installation directory before applying.',
   'launcher.installerNotInstalled': 'Not installed. Latest release: {latest}',
   'launcher.installerNotInstalledRust': 'Not installed. Latest Rust release: {latest} (standalone binary, no Python required).',
   'launcher.installerUpToDate': 'ChemSSH {installed} is up to date.',
@@ -510,6 +515,8 @@ const en = {
   'sftp.closeTab': 'Close',
   'sftp.closeAllTabs': 'Close all',
   'sftp.conflictTitle': 'An item with the same name already exists',
+  'sftp.uploadPathCollision': 'Multiple upload paths become {name}. Rename the conflicting items and try again.',
+  'sftp.uploadTargetClosed': 'The original upload session is no longer available. Nothing will be sent to another session.',
   'sftp.conflictBody': '"{name}" already exists. Choose how to handle it.',
   'sftp.conflictApplyAll': 'Apply the same action to remaining conflicts',
   'sftp.overwrite': 'Overwrite',
@@ -706,7 +713,8 @@ const en = {
 const zh: Record<keyof typeof en, string> = {
   'wait.starting': '正在启动 ChemSSH…',
   'wait.failedTitle': 'ChemSSH 启动失败',
-  'wait.failedUnknown': '会话在 ChemSSH 就绪前已停止。',
+  'wait.failedUnknown': '会话在 ChemSSH 就绪前停止，或转发已暂停。',
+  'shell.tabCleanupPending': '连接仍在关闭，请等待传输完成后再试。',
   'wait.retry': '重试',
   'wait.backToLauncher': '返回启动器',
   'app.backend': '后台',
@@ -748,6 +756,9 @@ const zh: Record<keyof typeof en, string> = {
   'backend.openRelease': '在浏览器中打开 GitHub 最新发布页',
   'backend.openReleaseFailed': '无法打开发布页：{error}',
   'backend.updateCheckFailed': '检查更新失败：{error}',
+  'backend.updateCheckFailedTitle': '检查更新失败',
+  'backend.updateCheckFailedPrompt': '所有更新源（直连与代理）均连接失败。\n是否打开 GitHub Release 页面手动下载？\n\n{error}',
+  'backend.openReleaseNow': '打开 GitHub Release',
   'backend.updateSettingSaved': '更新检查设置已保存',
   'backend.updateSettingFailed': '保存更新检查设置失败',
   'updater.pill': '更新 v{version}',
@@ -927,6 +938,7 @@ const zh: Record<keyof typeof en, string> = {
   'launcher.installerUpdate': '更新',
   'launcher.installerRepair': '修复',
   'launcher.installerApply': '应用到此服务器',
+  'launcher.installerRecheckTarget': '请先检查当前服务器和安装目录，再应用到配置。',
   'launcher.installerNotInstalled': '尚未安装，最新版本：{latest}',
   'launcher.installerNotInstalledRust': '尚未安装，最新 Rust 版本：{latest}（独立二进制，无需 Python 环境）。',
   'launcher.installerUpToDate': 'ChemSSH {installed} 已是最新版本。',
@@ -1207,6 +1219,8 @@ const zh: Record<keyof typeof en, string> = {
   'sftp.closeTab': '关闭',
   'sftp.closeAllTabs': '全部关闭',
   'sftp.conflictTitle': '目标中已存在同名项目',
+  'sftp.uploadPathCollision': '多个上传路径归一化后都变成了 {name}。请重命名冲突项目再试。',
+  'sftp.uploadTargetClosed': '原上传会话已关闭，不会将文件发送到其他会话。',
   'sftp.conflictBody': '“{name}” 已存在。请选择如何处理。',
   'sftp.conflictApplyAll': '对后续冲突应用相同操作',
   'sftp.overwrite': '覆盖',
@@ -1426,8 +1440,7 @@ export async function setLanguagePreference(preference: LanguagePreference) {
   applyLanguagePreference(preference)
   broadcastLanguagePreference(preference)
   try {
-    const currentSettings = await api<Record<string, unknown>>('/api/ui-settings').catch(() => ({}))
-    await postJSON('/api/ui-settings', { ...currentSettings, language: preference })
+    await api('/api/ui-settings', { method: 'PATCH', body: JSON.stringify({ language: preference }) })
   } catch (error) {
     applyLanguagePreference(previous)
     broadcastLanguagePreference(previous)

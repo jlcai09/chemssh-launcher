@@ -11,11 +11,12 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub use client::{
-    fetch_local_identity, CachedRawSftp, ChemSshIdentity, CheckPortResult, ExecOutput,
+    fetch_local_control_identity, fetch_local_identity, fetch_owned_local_identity, stop_owned_local_instance, ConnectionProof, local_proxy_reachable, CachedRawSftp,
+    ChemSshIdentity, CheckPortResult, ExecOutput, LocalControlIdentity,
     RemoteProcessHandle, SshConnection, SshCredentials,
 };
 pub use hostkey::{
-    fingerprint_sha256, normalize_host_address, HostKeyPolicy, HostKeyVerificationError,
+    fingerprint_sha256, normalize_host_address, ExpectedHostKey, HostKeyPolicy, HostKeyVerificationError,
     KnownHostsVerifier,
 };
 pub use proxy_bridge::{
@@ -72,6 +73,8 @@ pub enum SshError {
     Config(String),
     #[error("ssh protocol error: {0}")]
     Protocol(String),
+    #[error("identity endpoint returned HTTP {status}")]
+    IdentityHttpStatus { status: u16, owner_verified: bool },
     #[error("ssh timeout after {0:?}")]
     Timeout(Duration),
     #[error("io error: {0}")]
@@ -101,12 +104,12 @@ mod tests {
             .find("export http_proxy=http://127.0.0.1:43210\n")
             .unwrap();
         let pre_start_pos = cmd.find("cd /home/user/chemssh\n").unwrap();
-        let start_pos = cmd.find("nohup setsid sh -c '").unwrap();
+        let start_pos = cmd.find("nohup setsid \"$__chemssh_launcher_shell\" -c '").unwrap();
 
         assert!(set_e_pos < start_pos);
         assert!(set_e_pos < export_pos);
         assert!(export_pos < pre_start_pos);
-        assert!(pre_start_pos < start_pos);
+        assert!(start_pos < export_pos);
         assert!(cmd.contains("ChemSSH detached pid=%s log=%s"));
         assert!(!cmd.contains("trap "));
     }
@@ -167,7 +170,12 @@ mod tests {
         assert!(matches!(err, SshError::HostKeyVerification(ref e) if !e.mismatch));
 
         // AcceptNew saves first key and then Strict passes.
-        let accept = KnownHostsVerifier::new(&path, "example.com", 22, HostKeyPolicy::AcceptNew);
+        let accept = KnownHostsVerifier::new(
+            &path, "example.com", 22,
+            HostKeyPolicy::AcceptNew(ExpectedHostKey::for_key("example.com", 22, &key1)),
+        );
+        assert!(matches!(accept.verify(&key2), Err(SshError::HostKeyVerification(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         accept.verify(&key1).unwrap();
         strict.verify(&key1).unwrap();
 
@@ -176,10 +184,24 @@ mod tests {
         assert!(matches!(mismatch_err, SshError::HostKeyVerification(ref e) if e.mismatch));
 
         // ReplaceChanged replaces stored key and then Strict passes for key2.
-        let replace =
-            KnownHostsVerifier::new(&path, "example.com", 22, HostKeyPolicy::ReplaceChanged);
+        let existing = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, existing.replace("example.com ", "example.com,alias.example.com ")).unwrap();
+        let replace = KnownHostsVerifier::new(
+            &path, "example.com", 22,
+            HostKeyPolicy::ReplaceChanged(ExpectedHostKey::for_key("example.com", 22, &key2)),
+        );
+        assert!(matches!(replace.verify(&key1), Err(SshError::HostKeyVerification(_))));
+        let wrong_endpoint = KnownHostsVerifier::new(
+            &path, "another.example.com", 22,
+            HostKeyPolicy::AcceptNew(ExpectedHostKey::for_key("example.com", 22, &key2)),
+        );
+        assert!(matches!(wrong_endpoint.verify(&key2), Err(SshError::HostKeyVerification(_))));
         replace.verify(&key2).unwrap();
         strict.verify(&key2).unwrap();
+        let alias = KnownHostsVerifier::new(&path, "alias.example.com", 22, HostKeyPolicy::Strict);
+        alias.verify(&key1).unwrap();
+        assert!(serde_json::from_str::<HostKeyPolicy>(r#""accept_new""#).is_err());
+        assert!(serde_json::from_str::<HostKeyPolicy>(r#""replace_changed""#).is_err());
     }
 
     #[test]

@@ -14,13 +14,37 @@ use crate::SshError;
 
 static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostKeyPolicy {
     #[default]
     Strict,
-    AcceptNew,
-    ReplaceChanged,
+    AcceptNew(ExpectedHostKey),
+    ReplaceChanged(ExpectedHostKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedHostKey {
+    pub address: String,
+    pub key_type: String,
+    pub fingerprint: String,
+}
+
+impl ExpectedHostKey {
+    #[cfg(test)]
+    pub(crate) fn for_key(host: &str, port: u16, key: &PublicKey) -> Self {
+        Self {
+            address: normalize_host_address(host, port),
+            key_type: key_type_name(key),
+            fingerprint: fingerprint_sha256(key),
+        }
+    }
+
+    fn matches(&self, observed: &HostKeyVerificationError) -> bool {
+        self.address == observed.address
+            && self.key_type == observed.key_type
+            && self.fingerprint == observed.fingerprint
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,12 +78,11 @@ impl std::fmt::Display for HostKeyVerificationError {
 
 pub fn normalize_host_address(host: &str, port: u16) -> String {
     let trimmed = host.trim();
+    let bare = trimmed.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(trimmed);
     if port == 22 {
-        trimmed.to_string()
-    } else if trimmed.contains(':') && !trimmed.starts_with('[') {
-        format!("[{trimmed}]:{port}")
+        bare.to_string()
     } else {
-        format!("[{trimmed}]:{port}")
+        format!("[{bare}]:{port}")
     }
 }
 
@@ -179,7 +202,7 @@ impl KnownHostsVerifier {
         }
         let target_key_body = format!("{} {}", key_parts[0], key_parts[1]);
 
-        let content = fs::read_to_string(&self.path).unwrap_or_default();
+        let content = fs::read_to_string(&self.path)?;
         let mut previous_fingerprints = Vec::new();
         let mut matched_exact = false;
 
@@ -206,10 +229,6 @@ impl KnownHostsVerifier {
             }
         }
 
-        if matched_exact {
-            return Ok(());
-        }
-
         let mismatch = !previous_fingerprints.is_empty();
         let verification_err = HostKeyVerificationError {
             host: self.host.clone(),
@@ -221,22 +240,29 @@ impl KnownHostsVerifier {
             mismatch,
         };
 
-        match self.policy {
-            HostKeyPolicy::Strict => Err(SshError::HostKeyVerification(verification_err)),
-            HostKeyPolicy::AcceptNew => {
-                if mismatch {
-                    Err(SshError::HostKeyVerification(verification_err))
-                } else {
-                    append_known_host(&self.path, &address, &target_key_body)
-                }
+        // Confirmation is specific to the key shown in the dialog, including
+        // the endpoint and key type. Check before accepting even a known key
+        // if the request claims to approve a different observed key.
+        let approved = match &self.policy {
+            HostKeyPolicy::Strict => None,
+            HostKeyPolicy::AcceptNew(expected) | HostKeyPolicy::ReplaceChanged(expected) => {
+                Some(expected)
             }
-            HostKeyPolicy::ReplaceChanged => {
-                if mismatch {
-                    replace_known_host(&self.path, &address, key_parts[0], &target_key_body)
-                } else {
-                    append_known_host(&self.path, &address, &target_key_body)
-                }
+        };
+        if approved.is_some_and(|expected| !expected.matches(&verification_err)) {
+            return Err(SshError::HostKeyVerification(verification_err));
+        }
+        if matched_exact {
+            return Ok(());
+        }
+        match &self.policy {
+            HostKeyPolicy::AcceptNew(_) if !mismatch => {
+                append_known_host(&self.path, &address, &target_key_body)
             }
+            HostKeyPolicy::ReplaceChanged(_) if mismatch => {
+                replace_known_host(&self.path, &address, key_parts[0], &target_key_body)
+            }
+            _ => Err(SshError::HostKeyVerification(verification_err)),
         }
     }
 }
@@ -272,27 +298,37 @@ fn replace_known_host(
     key_type: &str,
     key_body: &str,
 ) -> Result<(), SshError> {
-    let content = fs::read_to_string(path).unwrap_or_default();
+    let content = fs::read_to_string(path)?;
+    let same_type_exists = content.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next()) {
+            (Some(hosts), Some(kind)) => {
+                !hosts.starts_with('#') && host_matches(hosts, address) && kind == key_type
+            }
+            _ => false,
+        }
+    });
     let mut kept = Vec::new();
     for line in content.lines() {
-        let trimmed = line.trim();
-        let mut drop_line = false;
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
-            if fields.len() >= 2 && host_matches(fields[0], address) {
-                // If an entry of the same key type exists, replace that key type;
-                // also drop mismatched entries for this address when replacing.
-                if fields[1] == key_type || !content.lines().any(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    f.len() >= 2 && host_matches(f[0], address) && f[1] == key_type
-                }) {
-                    drop_line = true;
+        let trimmed = line.trim_start();
+        if let Some((hosts, rest)) = trimmed.split_once(char::is_whitespace) {
+            if !hosts.starts_with('#') && host_matches(hosts, address) {
+                let kind = rest.split_whitespace().next();
+                if kind.is_some() && (kind == Some(key_type) || !same_type_exists) {
+                    let remaining = hosts
+                        .split(',')
+                        .filter(|entry| !entry.eq_ignore_ascii_case(address))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if !remaining.is_empty() {
+                        let indent = &line[..line.len() - trimmed.len()];
+                        kept.push(format!("{indent}{remaining} {rest}"));
+                    }
+                    continue;
                 }
             }
         }
-        if !drop_line {
-            kept.push(line.to_string());
-        }
+        kept.push(line.to_string());
     }
     kept.push(format!("{address} {key_body}"));
     let mut out = kept.join("\n");

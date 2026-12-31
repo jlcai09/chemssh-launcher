@@ -6,7 +6,6 @@
 //! over SFTP" when the server cannot reach GitHub.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +40,8 @@ struct JobInner {
     phase: String,
     message: String,
     lines: Vec<String>,
+    runtime: Option<BackendRuntime>,
+    install_dir: Option<String>,
     base: usize,
     pending: String,
 }
@@ -88,6 +89,12 @@ impl InstallerJob {
         self.inner.lock().unwrap().phase == "running"
     }
 
+    fn set_target(&self, runtime: BackendRuntime, install_dir: String) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.runtime = Some(runtime);
+        inner.install_dir = Some(install_dir);
+    }
+
     fn progress(&self, since: usize) -> InstallerProgress {
         let inner = self.inner.lock().unwrap();
         let end = inner.base + inner.lines.len();
@@ -102,6 +109,8 @@ impl InstallerJob {
             message: inner.message.clone(),
             lines,
             next: end,
+            runtime: inner.runtime,
+            install_dir: inner.install_dir.clone(),
         }
     }
 }
@@ -173,6 +182,8 @@ pub struct InstallerProgress {
     pub message: String,
     pub lines: Vec<String>,
     pub next: usize,
+    pub runtime: Option<BackendRuntime>,
+    pub install_dir: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,7 +331,7 @@ async fn exec_script(
         .exec_with_stdin("/bin/sh -s", script.as_bytes(), timeout_dur)
         .await
         .map_err(|e| e.to_string())?;
-    if out.exit_code.unwrap_or(0) != 0 {
+    if out.exit_code != Some(0) {
         return Err(format!(
             "remote probe failed: {}",
             out.stderr.trim().lines().last().unwrap_or("unknown error")
@@ -458,19 +469,22 @@ async fn prepare(
     let (mut proxy, proxy_warning) = ProxyGuard::start(&connection, &profile).await;
 
     let proxy_prefix = options.proxy_prefix().to_string();
-    let result: Result<(RemoteProbe, Manifest, bool), String> = async {
+    let result: Result<(RemoteProbe, Manifest, bool, Action), String> = async {
         let probe = RemoteProbe::parse(
             &exec_script(&connection, &build_probe_script(&dir), PROBE_EXEC_TIMEOUT).await?,
         );
         let (manifest, via_proxy) =
             fetch_manifest(&connection, &proxy, &proxy_prefix, manifest_per_try_secs).await?;
-        Ok((probe, manifest, via_proxy))
+        let action = plan_probe(&probe, &manifest, force_repair);
+        if !matches!(action, Action::UpToDate | Action::Ahead) {
+            manifest.archive_for_remote(&probe).map_err(|err| err.to_string())?;
+        }
+        Ok((probe, manifest, via_proxy, action))
     }
     .await;
 
     match result {
-        Ok((probe, manifest, manifest_via_proxy_prefix)) => {
-            let action = plan_probe(&probe, &manifest, force_repair);
+        Ok((probe, manifest, manifest_via_proxy_prefix, action)) => {
             Ok(Prepared {
                 connection,
                 profile,
@@ -529,17 +543,17 @@ async fn download_locally_and_upload(
     prep: &Prepared,
     job: &Arc<InstallerJob>,
 ) -> Result<String, String> {
-    let archive = prep.manifest.archive().map_err(|e| e.to_string())?;
+    let archive = prep.manifest.archive_for_remote(&prep.probe).map_err(|e| e.to_string())?;
     let urls = archive_urls(
         &prep.manifest.tag,
         &archive.name,
         prep.options.proxy_prefix(),
     );
-    let local_path: PathBuf = std::env::temp_dir().join(format!(
-        "chemssh-installer-{}-{}",
-        std::process::id(),
-        archive.name
-    ));
+    let scratch = tempfile::Builder::new()
+        .prefix("chemssh-installer-")
+        .tempdir()
+        .map_err(|err| format!("create download staging directory: {err}"))?;
+    let local_path = scratch.path().join(&archive.name);
     let proxy = prep.proxy.local_url.clone();
     let mut downloaded = false;
     for url in &urls {
@@ -658,7 +672,7 @@ async fn run_job(prep: Prepared, job: Arc<InstallerJob>) {
 }
 
 async fn run_job_inner(prep: &Prepared, job: &Arc<InstallerJob>) -> Result<(), String> {
-    let archive = prep.manifest.archive().map_err(|e| e.to_string())?.clone();
+    let archive = prep.manifest.archive_for_remote(&prep.probe).map_err(|e| e.to_string())?.clone();
     let urls = archive_urls(
         &prep.manifest.tag,
         &archive.name,
@@ -799,6 +813,7 @@ pub async fn installer_run(
             return Err(err);
         }
     };
+    job.set_target(check.latest_runtime, check.install_dir.clone());
     tokio::spawn(async move {
         let _session_gate = session_gate;
         run_job(prep, job).await;
@@ -819,6 +834,8 @@ pub fn installer_status(
             message: String::new(),
             lines: Vec::new(),
             next: 0,
+            runtime: None,
+            install_dir: None,
         },
     }
 }
@@ -837,7 +854,7 @@ pub fn installer_apply_profile(
         return Err("one-click install needs a remote profile".into());
     }
     let expr = dir.shell_expr();
-    let rt = runtime.unwrap_or(BackendRuntime::Python);
+    let rt = runtime.ok_or("confirm the installed backend runtime before applying the profile")?;
     let (pre_start, start) = profile_commands(&profile.pre_start_commands, &expr, rt);
     profile.pre_start_commands = pre_start;
     profile.start_command = start;
